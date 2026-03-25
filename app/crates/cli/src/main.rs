@@ -25,6 +25,7 @@ use ragenix_rekey_lib::{init_logging, manifest::Manifest};
 use std::path::Path;
 use thiserror::Error;
 
+use commands::combined::CombinedError;
 use commands::generate::{GenerateArgs, GenerateError};
 use commands::rekey::{RekeyArgs, RekeyError};
 use ragenix_rekey_lib::IdentitySession;
@@ -56,6 +57,9 @@ enum ApplicationError {
 
   #[error("Rekey failed: {0}")]
   Rekey(#[from] RekeyError),
+
+  #[error("Generate+rekey failed: {0}")]
+  Combined(#[from] CombinedError),
 
   #[error("Operation not yet implemented: {0}")]
   NotImplemented(String),
@@ -93,8 +97,6 @@ fn run(config: Config) -> Result<(), ApplicationError> {
       };
 
       if also_rekey {
-        // Combined generate + rekey: load identities at most once, even if
-        // only one side has work to do.
         let rekey_args = RekeyArgs {
           force: false,
           add_to_git,
@@ -102,17 +104,13 @@ fn run(config: Config) -> Result<(), ApplicationError> {
           no_prompt: config.no_prompt,
         };
 
-        let gen_plan = commands::generate::plan(&gen_args, &manifest)?;
-        // Pre-plan rekey against the current state solely to determine whether
-        // there is any work at all before prompting for a passphrase.
-        let pre_rekey_plan = commands::rekey::plan(&rekey_args, &manifest)?;
+        let plan = commands::combined::plan(&gen_args, &rekey_args, &manifest)?;
 
-        if gen_plan.is_empty() && pre_rekey_plan.is_empty() {
+        if plan.is_empty() {
           tracing::info!("nothing to generate or rekey (all secrets up to date)");
           return Ok(());
         }
 
-        // Single passphrase prompt covers both operations.
         let session = IdentitySession::load(
           &manifest.master_identities,
           &manifest.extra_encryption_pubkeys,
@@ -120,18 +118,7 @@ fn run(config: Config) -> Result<(), ApplicationError> {
         )
         .map_err(|e| ApplicationError::Generate(GenerateError::Identity(e)))?;
 
-        if !gen_plan.is_empty() {
-          if session.recipients.is_empty() {
-            return Err(ApplicationError::Generate(GenerateError::NoRecipients));
-          }
-          commands::generate::execute(gen_plan, &gen_args, &session)?;
-        }
-
-        // Re-plan rekey after generation so that freshly generated secrets
-        // (whose ident hash changes with their content) are included.  The
-        // pre-plan above was only used for the early-exit check.
-        let rekey_plan = commands::rekey::plan(&rekey_args, &manifest)?;
-        commands::rekey::execute(rekey_plan, &rekey_args, &session)?;
+        commands::combined::execute(plan, &gen_args, &rekey_args, &session)?;
       } else {
         commands::generate::run(&gen_args, &manifest)?;
       }

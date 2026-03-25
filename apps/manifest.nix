@@ -178,19 +178,26 @@ let
   makeHostConfig =
     hostname: node:
     let
-      # Only include secrets whose rekeyFile already exists on disk.
-      # builtins.hashFile (used below for identHash) fails at eval time if the
-      # file is absent, which would prevent the manifest from being built at all
-      # for brand-new generated secrets whose rekeyFile has not yet been created.
-      # Filtering here lets `generate` run successfully to create the file; the
-      # secret will appear here (and be rekeyed) once the file is committed to
-      # git and the flake is re-evaluated.
-      hostSecrets = filterAttrs (_: s: s.rekeyFile != null && builtins.pathExists s.rekeyFile) node.config.age.secrets;
+      # Include all secrets with a non-null rekeyFile.  Previously this filter
+      # also required builtins.pathExists, which excluded brand-new generated
+      # secrets (whose rekeyFile hadn't been created yet).  The Rust runtime now
+      # skips secrets whose source file doesn't exist at rekey time, and
+      # computes identHash dynamically from actual file content — so we no
+      # longer need to pre-filter or pre-compute the hash here.
+      hostSecrets = filterAttrs (_: s: s.rekeyFile != null) node.config.age.secrets;
       # Use the raw pubkey (not removeSuffix "\n") to match the bash rekey formula.
+      # Stored in the manifest so the Rust runtime can reproduce the identHash
+      # without re-deriving it from the stripped pubkey (avoids trailing-newline
+      # ambiguity).
       pubkeyHash = builtins.hashString "sha256" node.config.age.rekey.hostPubkey;
     in
     {
       pubkey = removeSuffix "\n" node.config.age.rekey.hostPubkey;
+      # pubkeyHash is the sha256 of the raw (un-stripped) pubkey string.  The
+      # Rust rekey command uses it to recompute identHash at runtime from the
+      # actual file content, which may differ from what Nix saw at eval time
+      # (e.g. for secrets that were just generated in the same workflow).
+      pubkeyHash = pubkeyHash;
       storageMode = node.config.age.rekey.storageMode;
       # Store as a flake-relative path (e.g. "./secrets/rekeyed/hostname") so
       # the Rust binary can resolve it against CWD (the user's actual flake
@@ -202,12 +209,6 @@ let
           null;
       secrets = mapAttrs (secretName: secret: {
         rekeyFile = relativeToFlake secret.rekeyFile;
-        # Compute the ident hash using the same formula as the bash rekey script
-        # so the Rust runtime resolves the same output filename every time.
-        # Formula: sha256(sha256(pubkey) + hashFile(rekeyFile))[..32]
-        identHash = builtins.substring 0 32 (
-          builtins.hashString "sha256" (pubkeyHash + builtins.hashFile "sha256" secret.rekeyFile)
-        );
         intermediary = secret.intermediary or false;
       }) hostSecrets;
     };

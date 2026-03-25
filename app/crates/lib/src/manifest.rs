@@ -127,6 +127,12 @@ pub struct HostConfig {
   /// The host's age public key (used as the rekey recipient).
   pub pubkey: String,
 
+  /// SHA-256 of the raw (un-stripped) host pubkey string, as computed by
+  /// `builtins.hashString "sha256"` in Nix.  Used by the Rust runtime to
+  /// reproduce the identity hash formula at rekey time from actual file
+  /// content, avoiding staleness when secrets were just generated.
+  pub pubkey_hash: String,
+
   /// Where rekeyed secrets are stored.
   pub storage_mode: StorageMode,
 
@@ -154,18 +160,6 @@ pub enum StorageMode {
 pub struct HostSecret {
   /// Relative path to the master-encrypted `.age` file.
   pub rekey_file: String,
-
-  /// Output filename prefix computed by Nix eval using the same formula as
-  /// the bash rekey script:
-  ///
-  /// ```text
-  /// sha256( sha256(pubkey) + hashFile(rekeyFile) )[..32]
-  /// ```
-  ///
-  /// Storing it in the manifest ensures Nix and Rust always agree on the
-  /// output path (avoids divergence from e.g. trailing newlines in pubkeys
-  /// read via `builtins.readFile`).
-  pub ident_hash: String,
 
   /// When true this secret is only used as an intermediary and should not
   /// be deployed to the host (a dummy secret is used in its place).
@@ -211,12 +205,10 @@ mod tests {
   #[test]
   fn host_secret_deserialises_required_fields() {
     let json = r#"{
-      "rekeyFile": "./secrets/foo.age",
-      "identHash": "abc123def456789012345678901234ab"
+      "rekeyFile": "./secrets/foo.age"
     }"#;
     let s: HostSecret = serde_json::from_str(json).unwrap();
     assert_eq!(s.rekey_file, "./secrets/foo.age");
-    assert_eq!(s.ident_hash, "abc123def456789012345678901234ab");
     assert!(!s.intermediary, "intermediary should default to false");
   }
 
@@ -224,7 +216,6 @@ mod tests {
   fn host_secret_deserialises_intermediary_true() {
     let json = r#"{
       "rekeyFile": "./secrets/ca.age",
-      "identHash": "deadbeef00000000000000000000abcd",
       "intermediary": true
     }"#;
     let s: HostSecret = serde_json::from_str(json).unwrap();
@@ -237,12 +228,12 @@ mod tests {
   fn host_config_with_local_storage() {
     let json = r#"{
       "pubkey": "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p",
+      "pubkeyHash": "aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344",
       "storageMode": "local",
       "localStorageDir": "./secrets/rekeyed/myhost",
       "secrets": {
         "myapp": {
-          "rekeyFile": "./secrets/myapp.age",
-          "identHash": "1234567890abcdef1234567890abcdef"
+          "rekeyFile": "./secrets/myapp.age"
         }
       }
     }"#;
@@ -256,6 +247,7 @@ mod tests {
   fn host_config_null_local_storage_dir() {
     let json = r#"{
       "pubkey": "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p",
+      "pubkeyHash": "aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344",
       "storageMode": "derivation",
       "localStorageDir": null,
       "secrets": {}
@@ -315,12 +307,12 @@ mod tests {
       "hosts": {
         "server": {
           "pubkey": "age1server",
+          "pubkeyHash": "aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344",
           "storageMode": "local",
           "localStorageDir": "./secrets/rekeyed/server",
           "secrets": {
             "db-pass": {
               "rekeyFile": "./secrets/db-pass.age",
-              "identHash": "ffffffffffffffffffffffffffffffff",
               "intermediary": false
             }
           }
@@ -336,7 +328,8 @@ mod tests {
     assert!(m.generate.is_empty());
     assert!(m.hosts.contains_key("server"));
     let server = &m.hosts["server"];
-    assert_eq!(server.secrets["db-pass"].ident_hash, "ffffffffffffffffffffffffffffffff");
+    assert_eq!(server.pubkey_hash, "aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344");
+    assert!(server.secrets.contains_key("db-pass"));
   }
 
   #[test]

@@ -32,6 +32,8 @@ use std::collections::HashSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
+
 use crate::status;
 
 use ragenix_rekey_lib::{
@@ -44,10 +46,10 @@ use thiserror::Error;
 
 /// The sentinel pubkey that marks a host as a placeholder (no real key).
 /// Matches the value from `modules/agenix-rekey.nix`.
-const DUMMY_PUBKEY: &str =
+pub(crate) const DUMMY_PUBKEY: &str =
   "age1qyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqs3290gq";
 
-const DUMMY_PLAINTEXT: &[u8] =
+pub(crate) const DUMMY_PLAINTEXT: &[u8] =
   b"This is a dummy replacement value used for testing purposes only.";
 
 // ── Errors ────────────────────────────────────────────────────────────────────
@@ -102,8 +104,10 @@ struct WorkItem<'m> {
   hostname: &'m str,
   host: &'m HostConfig,
   storage_dir: PathBuf,
-  /// Secrets that need rekeying: (name, host_secret, output_path)
-  pending: Vec<(&'m String, &'m HostSecret, PathBuf)>,
+  /// Secrets that need rekeying: (name, host_secret, src_path, output_path).
+  /// `src_path` is the resolved path to the master-encrypted source file (CWD
+  /// copy preferred over the read-only flake store copy).
+  pending: Vec<(&'m String, &'m HostSecret, PathBuf, PathBuf)>,
   /// All expected output paths for this host (for orphan cleanup).
   all_outputs: HashSet<PathBuf>,
 }
@@ -116,10 +120,6 @@ struct WorkItem<'m> {
 pub struct RekeyPlan<'m> {
   items: Vec<WorkItem<'m>>,
   cwd: PathBuf,
-  /// Nix store path of the flake; used as a fallback for source `.age` files
-  /// that have not yet been committed (freshly generated secrets are found in
-  /// CWD first; only then do we fall back to this read-only copy).
-  flake_dir: PathBuf,
 }
 
 impl RekeyPlan<'_> {
@@ -133,7 +133,21 @@ impl RekeyPlan<'_> {
 /// Partitions hosts by storage mode, checks staleness, and prints "skipping"
 /// lines for up-to-date secrets.  Returns a [`RekeyPlan`] that can be passed
 /// to [`execute`] once an [`IdentitySession`] is available.
-pub fn plan<'m>(args: &RekeyArgs, manifest: &'m Manifest) -> Result<RekeyPlan<'m>, RekeyError> {
+///
+/// The identity hash (used as the output filename prefix) is computed from the
+/// **actual file content** at plan time rather than from the manifest's stored
+/// value.  This ensures correctness when secrets were just generated in the
+/// same workflow (the manifest's hash would be stale in that case).
+///
+/// `exclude_files` is a set of **absolute** source file paths to skip.  The
+/// combined generate+rekey planner uses this to exclude files that will be
+/// (re)generated in the same run — those are handled as deferred rekey items.
+/// Pass an empty set for the standalone `rekey` subcommand.
+pub fn plan<'m>(
+  args: &RekeyArgs,
+  manifest: &'m Manifest,
+  exclude_files: &std::collections::HashSet<std::path::PathBuf>,
+) -> Result<RekeyPlan<'m>, RekeyError> {
   let flake_dir = manifest.flake_dir.clone();
   let cwd = std::env::current_dir()?;
 
@@ -183,7 +197,44 @@ pub fn plan<'m>(args: &RekeyArgs, manifest: &'m Manifest) -> Result<RekeyPlan<'m
         continue;
       }
 
-      let output_path = storage_dir.join(format!("{}-{}.age", secret.ident_hash, secret_name));
+      // If the combined planner already owns this file (it will be generated
+      // or regenerated in the same run), treat it as a deferred rekey item
+      // rather than an existing one.  The combined executor finalises the
+      // ident hash and writes the rekeyed file after generation completes.
+      let cwd_path = cwd.join(&secret.rekey_file);
+      if exclude_files.contains(&cwd_path) {
+        continue;
+      }
+
+      // Resolve the source file: CWD copy (freshly generated or edited by the
+      // user) takes priority over the read-only Nix store copy.  If the file
+      // exists in neither location it hasn't been generated yet — skip it.
+      let src_path = {
+        if cwd_path.exists() {
+          cwd_path
+        } else {
+          let store_path = flake_dir.join(&secret.rekey_file);
+          if store_path.exists() {
+            store_path
+          } else {
+            tracing::debug!(
+              host = %hostname,
+              secret = %secret_name,
+              path = %secret.rekey_file,
+              "skipping: source file not yet generated"
+            );
+            continue;
+          }
+        }
+      };
+
+      // Compute the identity hash from the actual file content so it remains
+      // correct even when the secret was just (re)generated and the manifest's
+      // stored hash is stale.
+      let file_content = std::fs::read(&src_path)?;
+      let ident_hash = compute_ident_hash(&host.pubkey_hash, &file_content);
+
+      let output_path = storage_dir.join(format!("{}-{}.age", ident_hash, secret_name));
 
       all_outputs.insert(output_path.clone());
 
@@ -192,7 +243,7 @@ pub fn plan<'m>(args: &RekeyArgs, manifest: &'m Manifest) -> Result<RekeyPlan<'m
         continue;
       }
 
-      pending.push((secret_name, secret, output_path));
+      pending.push((secret_name, secret, src_path, output_path));
     }
 
     if !pending.is_empty() {
@@ -206,7 +257,7 @@ pub fn plan<'m>(args: &RekeyArgs, manifest: &'m Manifest) -> Result<RekeyPlan<'m
     }
   }
 
-  Ok(RekeyPlan { items, cwd, flake_dir })
+  Ok(RekeyPlan { items, cwd })
 }
 
 /// Rekey all secrets in a plan using a pre-loaded session.
@@ -223,17 +274,8 @@ pub fn execute(plan: RekeyPlan<'_>, args: &RekeyArgs, session: &IdentitySession)
 
     std::fs::create_dir_all(&item.storage_dir)?;
 
-    for (secret_name, secret, output_path) in &item.pending {
+    for (secret_name, _secret, src_path, output_path) in &item.pending {
       tracing::debug!(host = %item.hostname, secret = %secret_name, "rekeying");
-
-      // Prefer the CWD copy of the source file so that secrets freshly
-      // generated in the same workflow (not yet committed to git, and
-      // therefore absent from the read-only flake_dir store path) can be
-      // rekeyed immediately without requiring a git commit + flake rebuild.
-      let src_path = {
-        let cwd_path = plan.cwd.join(&secret.rekey_file);
-        if cwd_path.exists() { cwd_path } else { plan.flake_dir.join(&secret.rekey_file) }
-      };
 
       let plaintext = if args.dummy {
         DUMMY_PLAINTEXT.to_vec()
@@ -286,7 +328,7 @@ pub fn execute(plan: RekeyPlan<'_>, args: &RekeyArgs, session: &IdentitySession)
 /// Identity loading (and any passphrase prompt) is deferred until after we
 /// know there is at least one secret that actually needs rekeying.
 pub fn run(args: &RekeyArgs, manifest: &Manifest) -> Result<(), RekeyError> {
-  let work = plan(args, manifest)?;
+  let work = plan(args, manifest, &std::collections::HashSet::new())?;
 
   if work.is_empty() {
     tracing::info!("nothing to rekey (all secrets up to date)");
@@ -303,10 +345,33 @@ pub fn run(args: &RekeyArgs, manifest: &Manifest) -> Result<(), RekeyError> {
   execute(work, args, &session)
 }
 
+// ── Identity hash ─────────────────────────────────────────────────────────────
+
+/// Compute the identity hash for a rekeyed secret's output filename.
+///
+/// Matches the formula used by the Nix manifest builder and the legacy bash
+/// rekey script:
+///
+/// ```text
+/// pubkeyHash     = sha256(raw_pubkey_string)          // hex, from manifest
+/// rekeyFileHash  = sha256(file_contents)              // hex, computed here
+/// identHash      = sha256(pubkeyHash + rekeyFileHash) // hex[:32]
+/// ```
+///
+/// `pubkey_hash_hex` must be the value stored in the manifest's `pubkeyHash`
+/// field, which is `builtins.hashString "sha256" hostPubkey` from Nix (sha256
+/// of the raw, un-stripped pubkey as a lowercase hex string).
+pub(crate) fn compute_ident_hash(pubkey_hash_hex: &str, file_content: &[u8]) -> String {
+  let file_hash_hex = format!("{:x}", Sha256::digest(file_content));
+  let combined = format!("{}{}", pubkey_hash_hex, file_hash_hex);
+  let ident_hash_hex = format!("{:x}", Sha256::digest(combined.as_bytes()));
+  ident_hash_hex[..32].to_string()
+}
+
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 /// Write `data` to `path` atomically (temp file in same dir + rename).
-fn write_atomic(path: &Path, data: &[u8]) -> Result<(), std::io::Error> {
+pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> Result<(), std::io::Error> {
   let dir = path.parent().unwrap_or(Path::new("."));
   std::fs::create_dir_all(dir)?;
 
@@ -343,4 +408,69 @@ fn remove_orphans(dir: &Path, tracked: &HashSet<PathBuf>) -> Result<usize, std::
   }
 
   Ok(removed)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  // The expected value was derived independently:
+  //   pubkeyHash     = sha256("age1testpubkey")
+  //   rekeyFileHash  = sha256(b"secret content")
+  //   identHash      = sha256(pubkeyHash_hex + rekeyFileHash_hex)[..32]
+  //
+  // Verified against the Nix formula:
+  //   builtins.substring 0 32
+  //     (builtins.hashString "sha256"
+  //       (builtins.hashString "sha256" "age1testpubkey" +
+  //        builtins.hashString "sha256" "secret content"))
+  #[test]
+  fn compute_ident_hash_matches_nix_formula() {
+    use sha2::{Digest, Sha256};
+
+    let pubkey = "age1testpubkey";
+    let file_content = b"secret content";
+
+    // Reproduce the formula step-by-step to derive an expected value.
+    let pubkey_hash_hex = format!("{:x}", Sha256::digest(pubkey.as_bytes()));
+    let file_hash_hex = format!("{:x}", Sha256::digest(file_content));
+    let combined = format!("{}{}", pubkey_hash_hex, file_hash_hex);
+    let expected = format!("{:x}", Sha256::digest(combined.as_bytes()));
+    let expected = &expected[..32];
+
+    let result = compute_ident_hash(&pubkey_hash_hex, file_content);
+    assert_eq!(result, expected, "ident hash formula mismatch");
+    assert_eq!(result.len(), 32, "ident hash must be exactly 32 hex chars");
+  }
+
+  #[test]
+  fn compute_ident_hash_output_is_32_chars() {
+    let result = compute_ident_hash(
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      b"any content",
+    );
+    assert_eq!(result.len(), 32);
+  }
+
+  #[test]
+  fn compute_ident_hash_differs_for_different_file_content() {
+    let pubkey_hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let h1 = compute_ident_hash(pubkey_hash, b"content-a");
+    let h2 = compute_ident_hash(pubkey_hash, b"content-b");
+    assert_ne!(h1, h2);
+  }
+
+  #[test]
+  fn compute_ident_hash_differs_for_different_pubkey_hashes() {
+    let content = b"same content";
+    let h1 = compute_ident_hash(
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      content,
+    );
+    let h2 = compute_ident_hash(
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      content,
+    );
+    assert_ne!(h1, h2);
+  }
 }

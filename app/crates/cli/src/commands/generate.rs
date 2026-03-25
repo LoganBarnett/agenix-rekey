@@ -103,10 +103,20 @@ pub struct GeneratePlan<'m> {
   cwd: PathBuf,
 }
 
-impl GeneratePlan<'_> {
+impl<'m> GeneratePlan<'m> {
   pub fn is_empty(&self) -> bool {
     self.entries.is_empty()
   }
+
+  /// Absolute paths (CWD-joined) of all output files this plan will write.
+  ///
+  /// Used by the combined generate+rekey planner to identify which host-secret
+  /// pairs reference a file that will be regenerated and therefore cannot have
+  /// their identity hash computed until after generation completes.
+  pub(crate) fn output_paths(&self) -> std::collections::HashSet<std::path::PathBuf> {
+    self.entries.iter().map(|e| self.cwd.join(&e.path)).collect()
+  }
+
 }
 
 /// Determine which entries need (re)generation without loading any identities.
