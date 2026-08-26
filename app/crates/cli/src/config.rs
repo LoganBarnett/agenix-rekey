@@ -1,12 +1,18 @@
 use clap::{Parser, Subcommand};
+use ragenix_rekey_lib::logging::{LogFormatParseError, LogLevelParseError};
 use ragenix_rekey_lib::{LogFormat, LogLevel};
 use std::path::PathBuf;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
-  #[error("Configuration validation failed: {0}")]
-  Validation(String),
+  // transparent: the parse errors already carry a complete
+  // "Invalid log level/format: ..." message.
+  #[error(transparent)]
+  LogLevel(#[from] LogLevelParseError),
+
+  #[error(transparent)]
+  LogFormat(#[from] LogFormatParseError),
 }
 
 /// Subcommands mirroring the agenix-rekey operations.
@@ -110,14 +116,12 @@ impl Config {
     let log_level = cli
       .log_level
       .unwrap_or_else(|| "info".to_string())
-      .parse::<LogLevel>()
-      .map_err(|e| ConfigError::Validation(e.to_string()))?;
+      .parse::<LogLevel>()?;
 
     let log_format = cli
       .log_format
       .unwrap_or_else(|| "text".to_string())
-      .parse::<LogFormat>()
-      .map_err(|e| ConfigError::Validation(e.to_string()))?;
+      .parse::<LogFormat>()?;
 
     Ok(Config {
       log_level,

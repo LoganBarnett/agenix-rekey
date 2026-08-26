@@ -13,14 +13,14 @@ let
     escapeShellArgs
     filterAttrs
     flip
-    hasPrefix
     makeBinPath
     mapAttrsToList
-    removePrefix
     ;
 
   inherit (import ../nix/lib.nix inputs)
     userFlakeDir
+    isLocalPath
+    localStorageDirFor
     ageHostEncrypt
     ageMasterDecrypt
     ;
@@ -155,17 +155,23 @@ let
           '';
         local =
           let
-            relativeToFlake =
-              filePath:
+            hostRekeyDir =
               let
-                fileStr = builtins.unsafeDiscardStringContext (toString filePath);
+                dir = localStorageDirFor hostName hostCfg;
               in
-              if hasPrefix userFlakeDir fileStr then
-                "." + removePrefix userFlakeDir fileStr
+              if dir == null then
+                throw ''
+                  Host ${hostName}: `age.rekey.localStorageDirs` has no
+                  directory inside the flake ${userFlakeDir}. Did you make sure
+                  to specify `age.rekey.localStorageDir` relative to the root of
+                  your flake?
+                ''
               else
-                throw "Cannot determine true origin of ${fileStr} which doesn't seem to be a direct subpath of the flake directory ${userFlakeDir}. Did you make sure to specify `age.rekey.localStorageDir` relative to the root of your flake?";
+                dir;
 
-            hostRekeyDir = relativeToFlake hostCfg.config.age.rekey.localStorageDir;
+            # Only rekey secrets owned by this flake; secrets owned by flake
+            # inputs are rekeyed from their own flake.
+            localSecretsToRekey = filterAttrs (_: s: isLocalPath s.rekeyFile) secretsToRekey;
             rekeyCommand =
               secretName: secret:
               let
@@ -208,7 +214,7 @@ let
 
             # Rekey secrets for ${hostName}
             mkdir -p ${hostRekeyDir}
-            ${concatStringsSep "\n" (mapAttrsToList rekeyCommand secretsToRekey)}
+            ${concatStringsSep "\n" (mapAttrsToList rekeyCommand localSecretsToRekey)}
 
             # Remove orphaned files
             REMOVED_ORPHANS=0

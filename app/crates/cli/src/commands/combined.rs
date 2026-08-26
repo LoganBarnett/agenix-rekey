@@ -39,15 +39,15 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
+use ragenix_rekey_lib::manifest::{HostConfig, Manifest};
 use ragenix_rekey_lib::{
-  decrypt_file, encrypt_to_recipients, parse_recipient_string, IdentitySession,
+  IdentitySession, decrypt_file, encrypt_to_recipients, parse_recipient_string,
 };
-use ragenix_rekey_lib::manifest::{HostConfig, HostSecret, Manifest, StorageMode};
 
-use crate::status;
 use super::generate::{self, GenerateArgs, GenerateError, GeneratePlan};
-use super::rekey::{self, RekeyArgs, RekeyError, RekeyPlan, DUMMY_PUBKEY, DUMMY_PLAINTEXT};
+use super::rekey::{self, DUMMY_PLAINTEXT, RekeyArgs, RekeyError, RekeyPlan};
 use super::rekey::{compute_ident_hash, write_atomic};
+use crate::status;
 
 // ── Errors ────────────────────────────────────────────────────────────────────
 
@@ -58,6 +58,9 @@ pub enum CombinedError {
 
   #[error("rekey step failed: {0}")]
   Rekey(#[from] RekeyError),
+
+  #[error("I/O error: {0}")]
+  Io(#[from] std::io::Error),
 }
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -91,9 +94,10 @@ pub struct CombinedPlan<'m> {
 impl CombinedPlan<'_> {
   /// True when there is nothing to do.
   pub fn is_empty(&self) -> bool {
-    self.gen_plan.is_empty() && self.existing_rekey.is_empty() && self.deferred.is_empty()
+    self.gen_plan.is_empty()
+      && self.existing_rekey.is_empty()
+      && self.deferred.is_empty()
   }
-
 }
 
 // ── Public API ────────────────────────────────────────────────────────────────
@@ -107,7 +111,7 @@ pub fn plan<'m>(
   rekey_args: &RekeyArgs,
   manifest: &'m Manifest,
 ) -> Result<CombinedPlan<'m>, CombinedError> {
-  let cwd = std::env::current_dir().map_err(GenerateError::Io)?;
+  let cwd = std::env::current_dir()?;
 
   // 1. Plan generation — validate filters, determine staleness.
   let gen_plan = generate::plan(gen_args, manifest)?;
@@ -125,7 +129,12 @@ pub fn plan<'m>(
   //    generate output set.  These secrets will be rekeyed after generation.
   let deferred = build_deferred_items(manifest, &gen_output_paths, &cwd)?;
 
-  Ok(CombinedPlan { gen_plan, existing_rekey, deferred, cwd })
+  Ok(CombinedPlan {
+    gen_plan,
+    existing_rekey,
+    deferred,
+    cwd,
+  })
 }
 
 /// Execute the combined plan using a pre-loaded identity session.
@@ -156,6 +165,10 @@ pub fn execute(
 
 /// Build deferred rekey items for every host-secret pair whose source file
 /// matches one of the paths the generate plan will write.
+///
+/// Host gating is shared with `rekey::plan` via [`rekey::rekeyable_hosts`];
+/// the skips were already reported there for the same manifest, so this pass
+/// uses a no-op reporter.
 fn build_deferred_items<'m>(
   manifest: &'m Manifest,
   gen_output_paths: &HashSet<PathBuf>,
@@ -165,49 +178,39 @@ fn build_deferred_items<'m>(
     return Ok(Vec::new());
   }
 
-  let mut deferred: Vec<DeferredItem<'m>> = Vec::new();
+  Ok(
+    rekey::rekeyable_hosts(manifest, |_, _| {})?
+      .into_iter()
+      .flat_map(|rekeyable| {
+        deferred_items_for_host(rekeyable, gen_output_paths, cwd)
+      })
+      .collect(),
+  )
+}
 
-  let mut hosts: Vec<(&String, &HostConfig)> = manifest.hosts.iter().collect();
-  hosts.sort_by_key(|(name, _)| name.as_str());
+/// The deferred rekey items of a single host: every non-intermediary secret
+/// whose source file will be written by the generate step.
+fn deferred_items_for_host<'m>(
+  rekeyable: rekey::RekeyableHost<'m>,
+  gen_output_paths: &HashSet<PathBuf>,
+  cwd: &Path,
+) -> Vec<DeferredItem<'m>> {
+  let storage_dir = cwd.join(rekeyable.storage_dir_rel);
 
-  for (hostname, host) in hosts {
-    if host.pubkey == DUMMY_PUBKEY {
-      continue;
-    }
-
-    let storage_dir = match (&host.storage_mode, &host.local_storage_dir) {
-      (StorageMode::Local, Some(dir)) => cwd.join(dir),
-      (StorageMode::Local, None) => {
-        return Err(RekeyError::MissingLocalStorageDir { host: hostname.clone() });
-      }
-      (StorageMode::Derivation, _) => {
-        // Already warned by rekey::plan for the same host; skip silently.
-        continue;
-      }
-    };
-
-    let mut secrets: Vec<(&String, &HostSecret)> = host.secrets.iter().collect();
-    secrets.sort_by_key(|(name, _): &(&String, &HostSecret)| name.as_str());
-
-    for (secret_name, secret) in secrets {
-      if secret.intermediary {
-        continue;
-      }
-
+  rekey::sorted(&rekeyable.host.secrets)
+    .into_iter()
+    .filter(|(_, secret)| !secret.intermediary)
+    .filter_map(|(secret_name, secret)| {
       let src_path = cwd.join(&secret.rekey_file);
-      if gen_output_paths.contains(&src_path) {
-        deferred.push(DeferredItem {
-          hostname,
-          host,
-          storage_dir: storage_dir.clone(),
-          secret_name,
-          src_path,
-        });
-      }
-    }
-  }
-
-  Ok(deferred)
+      gen_output_paths.contains(&src_path).then(|| DeferredItem {
+        hostname: rekeyable.hostname,
+        host: rekeyable.host,
+        storage_dir: storage_dir.clone(),
+        secret_name,
+        src_path,
+      })
+    })
+    .collect()
 }
 
 /// Rekey each deferred item now that its source file has been generated.
@@ -237,12 +240,13 @@ fn execute_deferred(
     let host = host_items[0].host;
     let storage_dir = &host_items[0].storage_dir;
 
-    let host_recipients = vec![
-      parse_recipient_string(&host.pubkey).map_err(|e| RekeyError::InvalidPubkey {
-        host: hostname.to_string(),
-        source: e,
-      })?,
-    ];
+    let host_recipients =
+      vec![parse_recipient_string(&host.pubkey).map_err(|e| {
+        RekeyError::InvalidPubkey {
+          host: hostname.to_string(),
+          source: e,
+        }
+      })?];
 
     std::fs::create_dir_all(storage_dir)?;
 
@@ -255,10 +259,11 @@ fn execute_deferred(
       // from its actual content (not from a stale manifest value).
       let file_content = std::fs::read(&item.src_path)?;
       let ident_hash = compute_ident_hash(&host.pubkey_hash, &file_content);
-      let output_path = item.storage_dir.join(format!("{}-{}.age", ident_hash, item.secret_name));
-
+      let output_path = item
+        .storage_dir
+        .join(format!("{}-{}.age", ident_hash, item.secret_name));
       if !args.force && output_path.exists() {
-        status::skipped(&format!("{}/{}", hostname, item.secret_name));
+        status::skipped_println(&format!("{}/{}", hostname, item.secret_name));
         continue;
       }
 
@@ -274,17 +279,15 @@ fn execute_deferred(
         })?
       };
 
-      let ciphertext =
-        encrypt_to_recipients(&plaintext, &host_recipients).map_err(|e| {
-          RekeyError::EncryptFailed {
-            host: hostname.to_string(),
-            source: e,
-          }
+      let ciphertext = encrypt_to_recipients(&plaintext, &host_recipients)
+        .map_err(|e| RekeyError::EncryptFailed {
+          host: hostname.to_string(),
+          source: e,
         })?;
 
       write_atomic(&output_path, &ciphertext)?;
 
-      status::rekeyed(&format!("{}/{}", hostname, item.secret_name));
+      status::rekeyed_println(&format!("{}/{}", hostname, item.secret_name));
       wrote_any = true;
     }
 

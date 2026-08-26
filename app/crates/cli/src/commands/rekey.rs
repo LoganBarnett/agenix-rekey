@@ -28,7 +28,7 @@
 //! outputPath = localStorageDir / identHash-secretName.age
 //! ```
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -36,10 +36,13 @@ use sha2::{Digest, Sha256};
 
 use crate::status;
 
-use ragenix_rekey_lib::{
-  decrypt_file, encrypt_to_recipients, parse_recipient_string, IdentityError, IdentitySession,
+use ragenix_rekey_lib::manifest::{
+  HostConfig, HostSecret, Manifest, StorageMode,
 };
-use ragenix_rekey_lib::manifest::{HostConfig, HostSecret, Manifest, StorageMode};
+use ragenix_rekey_lib::{
+  IdentityError, IdentitySession, decrypt_file, encrypt_to_recipients,
+  parse_recipient_string,
+};
 use thiserror::Error;
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -59,7 +62,10 @@ pub enum RekeyError {
   #[error("failed to load identities: {0}")]
   Identity(#[from] IdentityError),
 
-  #[error("host {host} has local storage mode but localStorageDir is not set")]
+  #[error(
+    "host {host} uses local storage mode and has secrets owned by this flake, \
+     but `age.rekey.localStorageDirs` contains no directory inside this flake"
+  )]
   MissingLocalStorageDir { host: String },
 
   #[error("invalid pubkey for host {host}: {source}")]
@@ -96,6 +102,137 @@ pub struct RekeyArgs {
   /// Substitute a dummy plaintext instead of decrypting; useful for CI.
   pub dummy: bool,
   pub no_prompt: bool,
+}
+
+// ── Host classification ───────────────────────────────────────────────────────
+//
+// Deciding whether a host participates in rekeying is separated from acting
+// on that decision: `classify_host` is a pure function of the host config,
+// reporting is a method the caller opts into, and the pipeline in
+// `rekeyable_hosts` merely wires the two together.  The combined
+// generate+rekey planner shares all of this.
+
+/// A map's entries as a `Vec` sorted by key — deterministic iteration order
+/// for planning and output.
+pub(crate) fn sorted<V>(map: &HashMap<String, V>) -> Vec<(&String, &V)> {
+  let mut entries: Vec<_> = map.iter().collect();
+  entries.sort_by_key(|(name, _)| name.as_str());
+  entries
+}
+
+/// Why a host takes no part in rekeying from this flake.
+pub(crate) enum HostSkipReason {
+  /// The host's pubkey is still the placeholder value (first deploy).
+  DummyPubkey,
+  /// Derivation storage mode is not implemented in the Rust runtime.
+  DerivationStorage,
+  /// This flake owns neither a storage directory nor deployable secrets for
+  /// the host; it is rekeyed entirely from the flake(s) that own it.
+  NotOwned,
+}
+
+impl HostSkipReason {
+  /// Report the skip.  Callers that have already reported (e.g. the combined
+  /// planner re-classifying the same manifest) simply don't call this.
+  pub(crate) fn log(&self, hostname: &str) {
+    match self {
+      HostSkipReason::DummyPubkey => {
+        tracing::info!(host = %hostname, "skipping (dummy pubkey)");
+      }
+      HostSkipReason::DerivationStorage => {
+        tracing::warn!(
+          host = %hostname,
+          "derivation storage mode is not yet supported by the Rust runtime; skipping"
+        );
+      }
+      HostSkipReason::NotOwned => {
+        tracing::debug!(
+          host = %hostname,
+          "skipping: no storage directory or deployable secrets owned by this flake"
+        );
+      }
+    }
+  }
+}
+
+/// How a host participates in rekeying from this flake.
+pub(crate) enum HostRekeyability<'m> {
+  /// Local storage mode with a directory owned by this flake.
+  Rekeyable { storage_dir_rel: &'m String },
+  /// Skipped for an expected reason.
+  Skipped(HostSkipReason),
+}
+
+/// Decide how `host` participates in rekeying from this flake.
+///
+/// Pure decision logic — no logging, no filesystem access.  The only error
+/// case is a host that has deployable secrets owned by this flake but no
+/// storage directory owned by it.
+pub(crate) fn classify_host<'m>(
+  hostname: &str,
+  host: &'m HostConfig,
+) -> Result<HostRekeyability<'m>, RekeyError> {
+  use HostRekeyability::{Rekeyable, Skipped};
+
+  if host.pubkey == DUMMY_PUBKEY {
+    return Ok(Skipped(HostSkipReason::DummyPubkey));
+  }
+  match (&host.storage_mode, host.local_storage_dir.as_ref()) {
+    (StorageMode::Local, Some(dir)) => Ok(Rekeyable {
+      storage_dir_rel: dir,
+    }),
+    (StorageMode::Local, None)
+      if host.secrets.values().any(|s| !s.intermediary) =>
+    {
+      Err(RekeyError::MissingLocalStorageDir {
+        host: hostname.to_string(),
+      })
+    }
+    (StorageMode::Local, None) => Ok(Skipped(HostSkipReason::NotOwned)),
+    (StorageMode::Derivation, _) => {
+      Ok(Skipped(HostSkipReason::DerivationStorage))
+    }
+  }
+}
+
+/// A host that can be rekeyed from this flake.
+pub(crate) struct RekeyableHost<'m> {
+  pub(crate) hostname: &'m String,
+  pub(crate) host: &'m HostConfig,
+  /// Flake-relative storage directory owned by this flake.
+  pub(crate) storage_dir_rel: &'m String,
+}
+
+/// The hosts of `manifest` that are rekeyable from this flake, in stable
+/// name order.  Each skipped host is passed to `report_skip`; a host that
+/// fails classification aborts the whole collection.
+pub(crate) fn rekeyable_hosts<'m>(
+  manifest: &'m Manifest,
+  report_skip: impl Fn(&str, &HostSkipReason),
+) -> Result<Vec<RekeyableHost<'m>>, RekeyError> {
+  Ok(
+    sorted(&manifest.hosts)
+      .into_iter()
+      .map(|(hostname, host)| {
+        classify_host(hostname, host).map(|c| (hostname, host, c))
+      })
+      .collect::<Result<Vec<_>, _>>()?
+      .into_iter()
+      .filter_map(|(hostname, host, classification)| match classification {
+        HostRekeyability::Rekeyable { storage_dir_rel } => {
+          Some(RekeyableHost {
+            hostname,
+            host,
+            storage_dir_rel,
+          })
+        }
+        HostRekeyability::Skipped(reason) => {
+          report_skip(hostname, &reason);
+          None
+        }
+      })
+      .collect(),
+  )
 }
 
 // ── Plan / execute split ───────────────────────────────────────────────────────
@@ -151,126 +288,209 @@ pub fn plan<'m>(
   let flake_dir = manifest.flake_dir.clone();
   let cwd = std::env::current_dir()?;
 
-  let mut local_hosts: Vec<(&String, &HostConfig)> = Vec::new();
+  let local_hosts =
+    rekeyable_hosts(manifest, |hostname, reason| reason.log(hostname))?;
 
-  let mut hosts: Vec<(&String, &HostConfig)> = manifest.hosts.iter().collect();
-  hosts.sort_by_key(|(name, _)| name.as_str());
+  report_external_secret_summary(manifest);
 
-  for (hostname, host) in hosts {
-    if host.pubkey == DUMMY_PUBKEY {
-      tracing::info!(host = %hostname, "skipping (dummy pubkey)");
-      continue;
-    }
-    match host.storage_mode {
-      StorageMode::Local => {
-        if host.local_storage_dir.is_none() {
-          return Err(RekeyError::MissingLocalStorageDir { host: hostname.clone() });
-        }
-        local_hosts.push((hostname, host));
-      }
-      StorageMode::Derivation => {
-        tracing::warn!(
-          host = %hostname,
-          "derivation storage mode is not yet supported by the Rust runtime; skipping"
-        );
-      }
-    }
-  }
-
-  let mut items: Vec<WorkItem<'m>> = Vec::new();
-
-  for (hostname, host) in &local_hosts {
-    // `local_storage_dir` is a flake-relative path (e.g. "./secrets/rekeyed/host").
-    // Resolve against CWD so writes go to the user's actual filesystem.
-    let storage_dir = cwd.join(host.local_storage_dir.as_ref().unwrap());
-    let mut pending = Vec::new();
-    let mut all_outputs = HashSet::new();
-
-    let mut secrets: Vec<(&String, &HostSecret)> = host.secrets.iter().collect();
-    secrets.sort_by_key(|(name, _)| name.as_str());
-
-    for (secret_name, secret) in secrets {
-      // Intermediary secrets exist only as generator dependencies and are
-      // never deployed to hosts.  Skip them entirely — any previously-rekeyed
-      // file will be removed by the orphan sweep below.
-      if secret.intermediary {
-        continue;
-      }
-
-      // If the combined planner already owns this file (it will be generated
-      // or regenerated in the same run), treat it as a deferred rekey item
-      // rather than an existing one.  The combined executor finalises the
-      // ident hash and writes the rekeyed file after generation completes.
-      let cwd_path = cwd.join(&secret.rekey_file);
-      if exclude_files.contains(&cwd_path) {
-        continue;
-      }
-
-      // Resolve the source file: CWD copy (freshly generated or edited by the
-      // user) takes priority over the read-only Nix store copy.  If the file
-      // exists in neither location it hasn't been generated yet — skip it.
-      let src_path = {
-        if cwd_path.exists() {
-          cwd_path
-        } else {
-          let store_path = flake_dir.join(&secret.rekey_file);
-          if store_path.exists() {
-            store_path
-          } else {
-            tracing::debug!(
-              host = %hostname,
-              secret = %secret_name,
-              path = %secret.rekey_file,
-              "skipping: source file not yet generated"
-            );
-            continue;
-          }
-        }
-      };
-
-      // Compute the identity hash from the actual file content so it remains
-      // correct even when the secret was just (re)generated and the manifest's
-      // stored hash is stale.
-      let file_content = std::fs::read(&src_path)?;
-      let ident_hash = compute_ident_hash(&host.pubkey_hash, &file_content);
-
-      let output_path = storage_dir.join(format!("{}-{}.age", ident_hash, secret_name));
-
-      all_outputs.insert(output_path.clone());
-
-      if !args.force && output_path.exists() {
-        status::skipped(&format!("{hostname}/{secret_name}"));
-        continue;
-      }
-
-      pending.push((secret_name, secret, src_path, output_path));
-    }
-
-    if !pending.is_empty() {
-      items.push(WorkItem {
-        hostname,
-        host,
-        storage_dir,
-        pending,
-        all_outputs,
-      });
-    }
-  }
+  let items: Vec<WorkItem<'m>> = local_hosts
+    .into_iter()
+    .filter_map(|rekeyable| {
+      plan_host(rekeyable, &cwd, &flake_dir, args, exclude_files).transpose()
+    })
+    .collect::<Result<_, _>>()?;
 
   Ok(RekeyPlan { items, cwd })
 }
 
+/// How a single secret participates in this rekey run.
+enum SecretDisposition {
+  /// Generator-only dependency; never deployed to hosts.  Any
+  /// previously-rekeyed file will be removed by the orphan sweep.
+  Intermediary,
+  /// The combined planner owns this file (it will be (re)generated in the
+  /// same run) and rekeys it after generation with a fresh identity hash.
+  Deferred,
+  /// The source file exists in neither the CWD nor the flake's store copy —
+  /// it hasn't been generated yet.
+  SourceMissing,
+  /// The rekeyed output for the current content already exists.
+  UpToDate { output_path: PathBuf },
+  /// Needs rekeying.
+  Pending {
+    src_path: PathBuf,
+    output_path: PathBuf,
+  },
+}
+
+/// Decide how a single secret participates in this rekey run.
+///
+/// Pure decision logic apart from the filesystem reads it is *about*:
+/// resolving the source file (CWD copy — freshly generated or edited by the
+/// user — takes priority over the read-only Nix store copy) and hashing its
+/// content.  The identity hash is computed from the **actual** file content
+/// so it remains correct even when the secret was just (re)generated and any
+/// manifest-recorded hash would be stale.
+#[allow(clippy::too_many_arguments)]
+fn classify_secret(
+  secret_name: &str,
+  secret: &HostSecret,
+  pubkey_hash: &str,
+  storage_dir: &Path,
+  cwd: &Path,
+  flake_dir: &Path,
+  force: bool,
+  exclude_files: &HashSet<PathBuf>,
+) -> Result<SecretDisposition, RekeyError> {
+  if secret.intermediary {
+    return Ok(SecretDisposition::Intermediary);
+  }
+
+  let cwd_path = cwd.join(&secret.rekey_file);
+  if exclude_files.contains(&cwd_path) {
+    return Ok(SecretDisposition::Deferred);
+  }
+
+  let store_path = flake_dir.join(&secret.rekey_file);
+  let src_path = match (cwd_path.exists(), store_path.exists()) {
+    (true, _) => cwd_path,
+    (false, true) => store_path,
+    (false, false) => return Ok(SecretDisposition::SourceMissing),
+  };
+
+  let file_content = std::fs::read(&src_path)?;
+  let ident_hash = compute_ident_hash(pubkey_hash, &file_content);
+  let output_path = storage_dir.join(format!("{ident_hash}-{secret_name}.age"));
+
+  if !force && output_path.exists() {
+    Ok(SecretDisposition::UpToDate { output_path })
+  } else {
+    Ok(SecretDisposition::Pending {
+      src_path,
+      output_path,
+    })
+  }
+}
+
+/// Plan the rekey work for one host: classify every secret, report the
+/// skips, and assemble a [`WorkItem`] when anything is pending.
+fn plan_host<'m>(
+  rekeyable: RekeyableHost<'m>,
+  cwd: &Path,
+  flake_dir: &Path,
+  args: &RekeyArgs,
+  exclude_files: &HashSet<PathBuf>,
+) -> Result<Option<WorkItem<'m>>, RekeyError> {
+  let RekeyableHost {
+    hostname,
+    host,
+    storage_dir_rel,
+  } = rekeyable;
+
+  // `storage_dir_rel` is a flake-relative path (e.g. "./secrets/rekeyed/host").
+  // Resolve against CWD so writes go to the user's actual filesystem.
+  let storage_dir = cwd.join(storage_dir_rel);
+
+  let classified: Vec<(&'m String, &'m HostSecret, SecretDisposition)> =
+    sorted(&host.secrets)
+      .into_iter()
+      .map(|(secret_name, secret)| {
+        classify_secret(
+          secret_name,
+          secret,
+          &host.pubkey_hash,
+          &storage_dir,
+          cwd,
+          flake_dir,
+          args.force,
+          exclude_files,
+        )
+        .map(|disposition| (secret_name, secret, disposition))
+      })
+      .collect::<Result<_, _>>()?;
+
+  // Reporting, separated from selection.
+  classified
+    .iter()
+    .for_each(|(secret_name, secret, disposition)| match disposition {
+      SecretDisposition::SourceMissing => tracing::debug!(
+        host = %hostname,
+        secret = %secret_name,
+        path = %secret.rekey_file,
+        "skipping: source file not yet generated"
+      ),
+      SecretDisposition::UpToDate { .. } => {
+        status::skipped_println(&format!("{hostname}/{secret_name}"));
+      }
+      _ => {}
+    });
+
+  // The orphan sweep must keep the outputs of BOTH up-to-date and pending
+  // secrets — everything else in the storage dir is fair game.
+  let all_outputs: HashSet<PathBuf> = classified
+    .iter()
+    .filter_map(|(_, _, disposition)| match disposition {
+      SecretDisposition::UpToDate { output_path }
+      | SecretDisposition::Pending { output_path, .. } => {
+        Some(output_path.clone())
+      }
+      _ => None,
+    })
+    .collect();
+
+  let pending: Vec<(&'m String, &'m HostSecret, PathBuf, PathBuf)> = classified
+    .into_iter()
+    .filter_map(|(secret_name, secret, disposition)| match disposition {
+      SecretDisposition::Pending {
+        src_path,
+        output_path,
+      } => Some((secret_name, secret, src_path, output_path)),
+      _ => None,
+    })
+    .collect();
+
+  Ok((!pending.is_empty()).then(|| WorkItem {
+    hostname,
+    host,
+    storage_dir,
+    pending,
+    all_outputs,
+  }))
+}
+
+/// Report how many secrets are owned by other flakes.  They never appear in
+/// `host.secrets` — the manifest only carries their count — so one summary
+/// line is all the user needs to know the omission is deliberate.
+fn report_external_secret_summary(manifest: &Manifest) {
+  let external_total: usize = manifest
+    .hosts
+    .values()
+    .map(|h| h.external_secret_count)
+    .sum();
+  if external_total > 0 {
+    tracing::info!(
+      count = external_total,
+      "skipping secrets owned by other flakes (rekey them from the flake that owns them)"
+    );
+  }
+}
+
 /// Rekey all secrets in a plan using a pre-loaded session.
-pub fn execute(plan: RekeyPlan<'_>, args: &RekeyArgs, session: &IdentitySession) -> Result<(), RekeyError> {
+pub fn execute(
+  plan: RekeyPlan<'_>,
+  args: &RekeyArgs,
+  session: &IdentitySession,
+) -> Result<(), RekeyError> {
   let mut total = 0usize;
 
   for item in &plan.items {
-    let host_recipients = vec![
-      parse_recipient_string(&item.host.pubkey).map_err(|e| RekeyError::InvalidPubkey {
-        host: item.hostname.to_string(),
-        source: e,
-      })?,
-    ];
+    let host_recipients =
+      vec![parse_recipient_string(&item.host.pubkey).map_err(|e| {
+        RekeyError::InvalidPubkey {
+          host: item.hostname.to_string(),
+          source: e,
+        }
+      })?];
 
     std::fs::create_dir_all(&item.storage_dir)?;
 
@@ -280,24 +500,24 @@ pub fn execute(plan: RekeyPlan<'_>, args: &RekeyArgs, session: &IdentitySession)
       let plaintext = if args.dummy {
         DUMMY_PLAINTEXT.to_vec()
       } else {
-        decrypt_file(&src_path, &session.identities).map_err(|e| RekeyError::DecryptFailed {
-          src: src_path.display().to_string(),
-          host: item.hostname.to_string(),
-          source: e,
-        })?
-      };
-
-      let ciphertext =
-        encrypt_to_recipients(&plaintext, &host_recipients).map_err(|e| {
-          RekeyError::EncryptFailed {
+        decrypt_file(&src_path, &session.identities).map_err(|e| {
+          RekeyError::DecryptFailed {
+            src: src_path.display().to_string(),
             host: item.hostname.to_string(),
             source: e,
           }
+        })?
+      };
+
+      let ciphertext = encrypt_to_recipients(&plaintext, &host_recipients)
+        .map_err(|e| RekeyError::EncryptFailed {
+          host: item.hostname.to_string(),
+          source: e,
         })?;
 
       write_atomic(output_path, &ciphertext)?;
 
-      status::rekeyed(&format!("{}/{}", item.hostname, secret_name));
+      status::rekeyed_println(&format!("{}/{}", item.hostname, secret_name));
       total += 1;
     }
 
@@ -361,7 +581,10 @@ pub fn run(args: &RekeyArgs, manifest: &Manifest) -> Result<(), RekeyError> {
 /// `pubkey_hash_hex` must be the value stored in the manifest's `pubkeyHash`
 /// field, which is `builtins.hashString "sha256" hostPubkey` from Nix (sha256
 /// of the raw, un-stripped pubkey as a lowercase hex string).
-pub(crate) fn compute_ident_hash(pubkey_hash_hex: &str, file_content: &[u8]) -> String {
+pub(crate) fn compute_ident_hash(
+  pubkey_hash_hex: &str,
+  file_content: &[u8],
+) -> String {
   let file_hash_hex = format!("{:x}", Sha256::digest(file_content));
   let combined = format!("{}{}", pubkey_hash_hex, file_hash_hex);
   let ident_hash_hex = format!("{:x}", Sha256::digest(combined.as_bytes()));
@@ -371,7 +594,10 @@ pub(crate) fn compute_ident_hash(pubkey_hash_hex: &str, file_content: &[u8]) -> 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 /// Write `data` to `path` atomically (temp file in same dir + rename).
-pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> Result<(), std::io::Error> {
+pub(crate) fn write_atomic(
+  path: &Path,
+  data: &[u8],
+) -> Result<(), std::io::Error> {
   let dir = path.parent().unwrap_or(Path::new("."));
   std::fs::create_dir_all(dir)?;
 
@@ -388,7 +614,10 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> Result<(), std::io::Erro
 
 /// Remove `.age` files in `dir` whose paths are not in `tracked`.
 /// Returns the number of files removed.
-fn remove_orphans(dir: &Path, tracked: &HashSet<PathBuf>) -> Result<usize, std::io::Error> {
+fn remove_orphans(
+  dir: &Path,
+  tracked: &HashSet<PathBuf>,
+) -> Result<usize, std::io::Error> {
   if !dir.exists() {
     return Ok(0);
   }
@@ -454,7 +683,8 @@ mod tests {
 
   #[test]
   fn compute_ident_hash_differs_for_different_file_content() {
-    let pubkey_hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let pubkey_hash =
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let h1 = compute_ident_hash(pubkey_hash, b"content-a");
     let h2 = compute_ident_hash(pubkey_hash, b"content-b");
     assert_ne!(h1, h2);

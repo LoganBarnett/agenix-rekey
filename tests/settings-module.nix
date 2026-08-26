@@ -201,11 +201,11 @@ let
         deps = [ ];
       };
     in
-    passIf (
-      lib.hasInfix sentinel script
-    ) "gitAdd argument is threaded through to generator scripts";
+    passIf (lib.hasInfix sentinel script) ''
+      gitAdd argument is threaded through to generator scripts
+    '';
 
-  # ── run all tests ────────────────────────────────────────────────────────────
+  # ── run all tests ───────────────────────────────────────────────────────────
 
   allResults = [
     testSettingsAccessible

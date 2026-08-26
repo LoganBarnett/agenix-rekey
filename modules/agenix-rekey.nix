@@ -8,7 +8,9 @@ nixpkgs:
 let
   inherit (lib)
     all
+    any
     assertMsg
+    attrValues
     concatMapStrings
     escapeShellArg
     filter
@@ -18,6 +20,7 @@ let
     hasAttr
     hasPrefix
     hasSuffix
+    head
     isAttrs
     isPath
     isString
@@ -35,6 +38,7 @@ let
     showOptionWithDefLocs
     substring
     types
+    unique
     ;
 
   target = (import ../nix/target-name.nix) { inherit config; };
@@ -74,6 +78,7 @@ let
       identHash = builtins.substring 0 32 (
         builtins.hashString "sha256" (pubkeyHash + builtins.hashFile "sha256" secret.rekeyFile)
       );
+      fileName = "${identHash}-${secret.name}.age";
 
       generateHint =
         if secret.generator != null then
@@ -85,18 +90,30 @@ let
       # This is important to ensure that the path only changes if there are actual changes to this
       # directory. If we were still using userFlake.outPath + "/secrets/[...]" or something similar,
       # then the path would change on each subsequent build because the flake path changes.
-      rekeyedPath =
-        builtins.path { path = config.age.rekey.localStorageDir; } + "/${identHash}-${secret.name}.age";
+      #
+      # The rekeyed output may live in any of the configured storage
+      # directories: a wrapper flake sees both its own directory and the ones
+      # inherited from flake inputs.  Directories that don't exist yet (e.g. a
+      # wrapper flake before its first rekey) are skipped, since builtins.path
+      # throws on nonexistent paths.
+      candidates = map (dir: builtins.path { path = dir; } + "/${fileName}") (
+        filter builtins.pathExists config.age.rekey.localStorageDirs
+      );
+      existing = filter builtins.pathExists candidates;
     in
     assert assertMsg (secret.rekeyFile != null -> builtins.pathExists secret.rekeyFile) ''
       [1;31mhost ${target}: age.secrets.${secret.id}.rekeyFile ([33m${toString secret.rekeyFile}[m[1;31m) doesn't exist.[0m ${generateHint}
     '';
-    assert assertMsg (builtins.pathExists rekeyedPath) ''
+    assert assertMsg (existing != [ ]) ''
       [1;31mhost ${target}: Rekeyed secret for age.secrets.${secret.id} not found, please run `[33magenix rekey -a[1;31m` again and make sure to add the results to git.[m
-      [90m  rekeyed secret path: ${toString rekeyedPath}[m
+      [90m  searched paths:[m
+      ${concatMapStrings (
+        dir: "[90m    ${toString dir}/${fileName}[m\n"
+      ) config.age.rekey.localStorageDirs}
     '';
-    # Return rekeyed path after checking that both the rekeyFile (original) and rekeyed version exist
-    rekeyedPath;
+    # Return the rekeyed path after checking that both the rekeyFile
+    # (original) and a rekeyed version exist.
+    head existing;
 
   generatorType = types.submodule (submod: {
     options = {
@@ -244,10 +261,28 @@ let
 in
 {
   config = {
+    # Fold the singular option into the list so that
+    # `config.age.rekey.localStorageDirs` is always the effective set of
+    # storage directories, regardless of which option(s) were used to
+    # configure them.
+    age.rekey.localStorageDirs = mkIf (config.age.rekey.localStorageDir != null) [
+      config.age.rekey.localStorageDir
+    ];
+
     assertions = [
       {
         assertion = config.age.rekey.masterIdentities != [ ];
         message = "rekey.masterIdentities must be set.";
+      }
+      {
+        # Guard on a rekeyable secret existing so that reading `storageMode`
+        # (whose default aborts when unset) is only forced for hosts that
+        # actually use rekeying — matching when `rekeyedLocalSecret` would
+        # need the storage directories.
+        assertion =
+          any (s: s.rekeyFile != null) (attrValues config.age.secrets)
+          -> (config.age.rekey.storageMode == "local" -> config.age.rekey.localStorageDirs != [ ]);
+        message = ''age.rekey.localStorageDir or age.rekey.localStorageDirs must be set when age.rekey.storageMode = "local".'';
       }
     ]
     ++ flatten (
@@ -627,7 +662,8 @@ in
       };
 
       localStorageDir = mkOption {
-        type = types.path;
+        type = types.nullOr types.path;
+        default = null;
         example = literalExpression ''./. /* <- flake root */ + "/secrets/rekeyed/myhost" /* separate folder for each host */'';
         description = ''
           Only used when `storageMode = "local"`.
@@ -635,6 +671,32 @@ in
           The local storage directory for rekeyed secrets. MUST be a path inside of your repository,
           and it MUST be constructed by concatenating to the root directory of your flake. Follow
           the example.
+
+          This is shorthand for a single-entry `localStorageDirs`; setting it
+          appends to that list.
+        '';
+      };
+
+      localStorageDirs = mkOption {
+        type = types.listOf types.path;
+        default = [ ];
+        apply = unique;
+        example = literalExpression ''[ (./. /* <- flake root */ + "/secrets/rekeyed/myhost") ]'';
+        description = ''
+          Only used when `storageMode = "local"`.
+
+          All directories that are searched for rekeyed secrets of this host.
+          Each entry MUST be constructed by concatenating to the root
+          directory of the flake that owns it, like `localStorageDir`.
+
+          This becomes relevant when a wrapper flake pulls in another flake's
+          host configurations as a flake input and adds secrets of its own:
+          the wrapper appends its own storage directory here, so rekeyed
+          secrets are found both in the input flake's directory (for the
+          secrets it owns) and in the wrapper's directory (for the wrapper's
+          own secrets).  Running `agenix rekey` only ever writes to the
+          directory owned by the flake it is invoked from; secrets owned by
+          other flakes are left alone.
         '';
       };
 

@@ -114,7 +114,11 @@ pub struct DependencyEntry {
   /// The hostname that defines this secret.
   pub host: String,
 
-  /// Relative path from the flake root to the dependency's `.age` file.
+  /// Path to the dependency's `.age` file: relative to the flake root when this
+  /// flake owns the dependency, or an absolute Nix store path when the
+  /// dependency is owned by another flake (a flake input).  Absolute paths are
+  /// read straight from the store; `Path::join` against the flake root yields
+  /// the absolute path unchanged.
   pub path: String,
 }
 
@@ -136,12 +140,22 @@ pub struct HostConfig {
   /// Where rekeyed secrets are stored.
   pub storage_mode: StorageMode,
 
-  /// Directory for rekeyed secrets.  Required when `storage_mode` is
-  /// [`StorageMode::Local`].
+  /// Directory for rekeyed secrets, relative to the flake root.  `None` either
+  /// when `storage_mode` is [`StorageMode::Derivation`] or when the invoking
+  /// flake owns no storage directory for this host (all of the host's secrets
+  /// belong to other flakes).
   pub local_storage_dir: Option<String>,
 
-  /// Secrets to rekey for this host, keyed by secret name.
+  /// Secrets to rekey for this host, keyed by secret name.  Contains only
+  /// secrets owned by the invoking flake; secrets owned by flake inputs are
+  /// omitted entirely and surface via `external_secret_count`.
   pub secrets: HashMap<String, HostSecret>,
+
+  /// Number of secrets on this host that are owned by another flake and were
+  /// therefore omitted from `secrets`.  They are generated and rekeyed by
+  /// running agenix from the flake that owns them.  This detects omissions.
+  #[serde(default)]
+  pub external_secret_count: usize,
 }
 
 /// Storage strategy for rekeyed secrets.
@@ -238,7 +252,10 @@ mod tests {
       }
     }"#;
     let h: HostConfig = serde_json::from_str(json).unwrap();
-    assert_eq!(h.local_storage_dir.as_deref(), Some("./secrets/rekeyed/myhost"));
+    assert_eq!(
+      h.local_storage_dir.as_deref(),
+      Some("./secrets/rekeyed/myhost")
+    );
     assert!(matches!(h.storage_mode, StorageMode::Local));
     assert!(h.secrets.contains_key("myapp"));
   }
@@ -255,6 +272,35 @@ mod tests {
     let h: HostConfig = serde_json::from_str(json).unwrap();
     assert!(h.local_storage_dir.is_none());
     assert!(matches!(h.storage_mode, StorageMode::Derivation));
+  }
+
+  #[test]
+  fn host_config_external_secret_count_defaults_to_zero() {
+    // Manifests from before multi-flake support carry no externalSecretCount.
+    let json = r#"{
+      "pubkey": "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p",
+      "pubkeyHash": "aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344",
+      "storageMode": "local",
+      "localStorageDir": "./secrets/rekeyed/myhost",
+      "secrets": {}
+    }"#;
+    let h: HostConfig = serde_json::from_str(json).unwrap();
+    assert_eq!(h.external_secret_count, 0);
+  }
+
+  #[test]
+  fn host_config_external_secret_count_deserialises() {
+    let json = r#"{
+      "pubkey": "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p",
+      "pubkeyHash": "aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344",
+      "storageMode": "local",
+      "localStorageDir": null,
+      "externalSecretCount": 7,
+      "secrets": {}
+    }"#;
+    let h: HostConfig = serde_json::from_str(json).unwrap();
+    assert_eq!(h.external_secret_count, 7);
+    assert!(h.local_storage_dir.is_none());
   }
 
   // ── GenerateEntry ────────────────────────────────────────────────────────────
@@ -290,6 +336,26 @@ mod tests {
     assert_eq!(e.dependencies[0].name, "ca");
     assert_eq!(e.dependencies[0].host, "host1");
     assert_eq!(e.dependencies[0].path, "./secrets/ca.age");
+  }
+
+  #[test]
+  fn generate_entry_with_absolute_dependency_path() {
+    // A dependency owned by another flake keeps its absolute store path.
+    let json = r#"{
+      "path": "./secrets/leaf.age",
+      "defs": ["host1:leaf"],
+      "script": "sign",
+      "tags": [],
+      "settings": null,
+      "dependencies": [
+        {"name": "ca", "host": "host1", "path": "/nix/store/abcdef-source/secrets/ca.age"}
+      ]
+    }"#;
+    let e: GenerateEntry = serde_json::from_str(json).unwrap();
+    assert_eq!(
+      e.dependencies[0].path,
+      "/nix/store/abcdef-source/secrets/ca.age"
+    );
   }
 
   // ── Full Manifest ────────────────────────────────────────────────────────────
@@ -328,7 +394,10 @@ mod tests {
     assert!(m.generate.is_empty());
     assert!(m.hosts.contains_key("server"));
     let server = &m.hosts["server"];
-    assert_eq!(server.pubkey_hash, "aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344");
+    assert_eq!(
+      server.pubkey_hash,
+      "aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344"
+    );
     assert!(server.secrets.contains_key("db-pass"));
   }
 

@@ -28,14 +28,16 @@ use thiserror::Error;
 use commands::combined::CombinedError;
 use commands::generate::{GenerateArgs, GenerateError};
 use commands::rekey::{RekeyArgs, RekeyError};
-use ragenix_rekey_lib::IdentitySession;
+use ragenix_rekey_lib::{IdentityError, IdentitySession};
 
 #[derive(Debug, Error)]
 enum ApplicationError {
   #[error("Failed to load configuration: {0}")]
   ConfigurationLoad(#[from] ConfigError),
 
-  #[error("--manifest / RAGENIX_REKEY_MANIFEST is required for this subcommand")]
+  #[error(
+    "--manifest / RAGENIX_REKEY_MANIFEST is required for this subcommand"
+  )]
   ManifestRequired,
 
   #[error("Failed to read manifest {path}: {source}")]
@@ -51,6 +53,9 @@ enum ApplicationError {
     #[source]
     source: serde_json::Error,
   },
+
+  #[error("Failed to load identities: {0}")]
+  Identity(#[from] IdentityError),
 
   #[error("Generate failed: {0}")]
   Generate(#[from] GenerateError),
@@ -107,7 +112,9 @@ fn run(config: Config) -> Result<(), ApplicationError> {
         let plan = commands::combined::plan(&gen_args, &rekey_args, &manifest)?;
 
         if plan.is_empty() {
-          tracing::info!("nothing to generate or rekey (all secrets up to date)");
+          tracing::info!(
+            "nothing to generate or rekey (all secrets up to date)"
+          );
           return Ok(());
         }
 
@@ -115,8 +122,7 @@ fn run(config: Config) -> Result<(), ApplicationError> {
           &manifest.master_identities,
           &manifest.extra_encryption_pubkeys,
           config.no_prompt,
-        )
-        .map_err(|e| ApplicationError::Generate(GenerateError::Identity(e)))?;
+        )?;
 
         commands::combined::execute(plan, &gen_args, &rekey_args, &session)?;
       } else {
@@ -126,9 +132,18 @@ fn run(config: Config) -> Result<(), ApplicationError> {
       Ok(())
     }
 
-    Command::Rekey { force, add_to_git, dummy } => {
+    Command::Rekey {
+      force,
+      add_to_git,
+      dummy,
+    } => {
       let manifest = load_manifest(config.manifest.as_deref())?;
-      let args = RekeyArgs { force, add_to_git, dummy, no_prompt: config.no_prompt };
+      let args = RekeyArgs {
+        force,
+        add_to_git,
+        dummy,
+        no_prompt: config.no_prompt,
+      };
       commands::rekey::run(&args, &manifest)?;
       Ok(())
     }
@@ -138,7 +153,9 @@ fn run(config: Config) -> Result<(), ApplicationError> {
       Err(ApplicationError::NotImplemented("edit".into()))
     }
 
-    Command::UpdateMasterkeys => Err(ApplicationError::NotImplemented("update-masterkeys".into())),
+    Command::UpdateMasterkeys => {
+      Err(ApplicationError::NotImplemented("update-masterkeys".into()))
+    }
   }
 }
 
@@ -146,9 +163,11 @@ fn run(config: Config) -> Result<(), ApplicationError> {
 fn load_manifest(path: Option<&Path>) -> Result<Manifest, ApplicationError> {
   let path = path.ok_or(ApplicationError::ManifestRequired)?;
 
-  let content = std::fs::read_to_string(path).map_err(|e| ApplicationError::ManifestRead {
-    path: path.display().to_string(),
-    source: e,
+  let content = std::fs::read_to_string(path).map_err(|e| {
+    ApplicationError::ManifestRead {
+      path: path.display().to_string(),
+      source: e,
+    }
   })?;
 
   serde_json::from_str(&content).map_err(|e| ApplicationError::ManifestParse {

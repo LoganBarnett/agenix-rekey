@@ -82,7 +82,8 @@ impl IdentitySession {
 
     for mi in master_identities {
       let path = &mi.identity;
-      let is_passphrase_protected = path.extension().map_or(false, |e| e == "age");
+      let is_passphrase_protected =
+        path.extension().map_or(false, |e| e == "age");
 
       let (loaded_ids, implicit_pubkey) = if is_passphrase_protected {
         if no_prompt {
@@ -176,12 +177,18 @@ fn read_passphrase(prompt: impl AsRef<str>) -> Result<String, std::io::Error> {
   if let Some(tty_path) =
     terminal_path_from_fd(2).or_else(|| terminal_path_from_fd(1))
   {
-    if let Ok(tty) = std::fs::OpenOptions::new().read(true).write(true).open(&tty_path) {
+    if let Ok(tty) = std::fs::OpenOptions::new()
+      .read(true)
+      .write(true)
+      .open(&tty_path)
+    {
       use std::io::Write;
       if let Ok(mut w) = tty.try_clone() {
         let _ = write!(w, "{}", prompt.as_ref());
       }
-      return rpassword::read_password_from_bufread(&mut std::io::BufReader::new(tty));
+      return rpassword::read_password_from_bufread(
+        &mut std::io::BufReader::new(tty),
+      );
     }
   }
 
@@ -223,7 +230,10 @@ fn terminal_path_from_fd(fd: i32) -> Option<String> {
   if ptr.is_null() {
     return None;
   }
-  unsafe { CStr::from_ptr(ptr) }.to_str().ok().map(|s| s.to_string())
+  unsafe { CStr::from_ptr(ptr) }
+    .to_str()
+    .ok()
+    .map(|s| s.to_string())
 }
 
 // ── Identity file loading ─────────────────────────────────────────────────────
@@ -269,17 +279,20 @@ fn load_passphrase_identity_file(
   // ArmoredReader::new wraps with BufReader, which implements BufRead.
   let reader = ArmoredReader::new(file);
 
-  let decryptor =
-    age::Decryptor::new_buffered(reader).map_err(|e| IdentityError::AgeDecrypt {
+  let decryptor = age::Decryptor::new_buffered(reader).map_err(|e| {
+    IdentityError::AgeDecrypt {
       path: path_str.clone(),
       message: e.to_string(),
-    })?;
+    }
+  })?;
 
   if !decryptor.is_scrypt() {
     return Err(IdentityError::AgeDecrypt {
       path: path_str.clone(),
-      message: "expected passphrase-encrypted identity file (scrypt), but got recipients-based file; \
-                remove the .age extension or check your masterIdentities config".to_string(),
+      message: "expected passphrase-encrypted identity file (scrypt), but got \
+                recipients-based file; remove the .age extension or check your \
+                masterIdentities config"
+        .to_string(),
     });
   }
 
@@ -300,10 +313,12 @@ fn load_passphrase_identity_file(
     })?;
 
   let mut decrypted = Vec::new();
-  stream.read_to_end(&mut decrypted).map_err(|e| IdentityError::Io {
-    path: path_str.clone(),
-    source: e,
-  })?;
+  stream
+    .read_to_end(&mut decrypted)
+    .map_err(|e| IdentityError::Io {
+      path: path_str.clone(),
+      source: e,
+    })?;
 
   // Scan the decrypted text for a pubkey comment before consuming the bytes.
   // The decrypted content is UTF-8 identity text; lossy conversion is safe here
@@ -355,7 +370,9 @@ fn scan_pubkey_lines(content: &str) -> Option<String> {
 }
 
 /// Scan an identity file for a `# public key: age1...` comment line.
-fn extract_pubkey_comment(path: &Path) -> Result<Option<String>, IdentityError> {
+fn extract_pubkey_comment(
+  path: &Path,
+) -> Result<Option<String>, IdentityError> {
   let content =
     std::fs::read_to_string(path).map_err(|e| IdentityError::Io {
       path: path.to_string_lossy().into_owned(),
@@ -374,6 +391,9 @@ fn extract_pubkey_comment(path: &Path) -> Result<Option<String>, IdentityError> 
 pub fn parse_recipient_string(
   s: &str,
 ) -> Result<Box<dyn age::Recipient + Send>, IdentityError> {
+  // The Nix module coerces path-typed pubkeys with readFile, which keeps the
+  // file's trailing newline, and Bech32 parsing rejects it.
+  let s = s.trim();
   if s.starts_with("age1") {
     s.parse::<age::x25519::Recipient>()
       .map(|r| Box::new(r) as Box<dyn age::Recipient + Send>)
@@ -395,9 +415,10 @@ pub fn parse_recipient_string(
   } else {
     Err(IdentityError::InvalidPubkey {
       pubkey: s.to_string(),
-      reason: "unrecognized format (expected age1..., ssh-ed25519/ssh-rsa key, \
+      reason:
+        "unrecognized format (expected age1..., ssh-ed25519/ssh-rsa key, \
                or absolute path to recipient file)"
-        .to_string(),
+          .to_string(),
     })
   }
 }
@@ -440,7 +461,10 @@ mod tests {
                    AGE-SECRET-KEY-1QJMXVFQ...\n";
     assert_eq!(
       scan_pubkey_lines(content),
-      Some("age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p".to_string())
+      Some(
+        "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p"
+          .to_string()
+      )
     );
   }
 
@@ -491,6 +515,16 @@ mod tests {
     let content = "# public key: age1crlf\r\nAGE-SECRET-KEY-1...\r\n";
     assert_eq!(scan_pubkey_lines(content), Some("age1crlf".to_string()));
   }
+
+  // ── parse_recipient_string ───────────────────────────────────────────────────
+
+  #[test]
+  fn parse_recipient_accepts_trailing_newline() {
+    // The Nix module's readFile coercion delivers newline-terminated pubkeys.
+    let key =
+      "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p\n";
+    assert!(parse_recipient_string(key).is_ok());
+  }
 }
 
 // ── Cryptographic helpers ─────────────────────────────────────────────────────
@@ -525,26 +559,30 @@ fn decrypt_bufread<R: Read>(
   // which implements BufRead, enabling new_buffered.
   let armored = ArmoredReader::new(reader);
 
-  let decryptor =
-    age::Decryptor::new_buffered(armored).map_err(|e| IdentityError::Decrypt {
+  let decryptor = age::Decryptor::new_buffered(armored).map_err(|e| {
+    IdentityError::Decrypt {
       path: path_hint.to_string(),
       message: e.to_string(),
-    })?;
+    }
+  })?;
 
-  let refs: Vec<&dyn age::Identity> = identities.iter().map(|i| i.as_ref()).collect();
+  let refs: Vec<&dyn age::Identity> =
+    identities.iter().map(|i| i.as_ref()).collect();
 
-  let mut stream = decryptor
-    .decrypt(refs.into_iter())
+  let mut stream = decryptor.decrypt(refs.into_iter()).map_err(|e| {
+    IdentityError::Decrypt {
+      path: path_hint.to_string(),
+      message: e.to_string(),
+    }
+  })?;
+
+  let mut output = Vec::new();
+  stream
+    .read_to_end(&mut output)
     .map_err(|e| IdentityError::Decrypt {
       path: path_hint.to_string(),
       message: e.to_string(),
     })?;
-
-  let mut output = Vec::new();
-  stream.read_to_end(&mut output).map_err(|e| IdentityError::Decrypt {
-    path: path_hint.to_string(),
-    message: e.to_string(),
-  })?;
 
   Ok(output)
 }
@@ -555,8 +593,10 @@ pub fn encrypt_to_recipients(
   recipients: &[Box<dyn age::Recipient + Send>],
 ) -> Result<Vec<u8>, IdentityError> {
   // Cast Box<dyn Recipient + Send> → &dyn Recipient (coercion needed by with_recipients).
-  let refs: Vec<&dyn age::Recipient> =
-    recipients.iter().map(|r| r.as_ref() as &dyn age::Recipient).collect();
+  let refs: Vec<&dyn age::Recipient> = recipients
+    .iter()
+    .map(|r| r.as_ref() as &dyn age::Recipient)
+    .collect();
 
   let encryptor = age::Encryptor::with_recipients(refs.into_iter())
     .map_err(|e| IdentityError::Encrypt(e.to_string()))?;
@@ -565,13 +605,20 @@ pub fn encrypt_to_recipients(
   let armor = ArmoredWriter::wrap_output(&mut output, Format::AsciiArmor)
     .map_err(|e| IdentityError::Encrypt(e.to_string()))?;
 
-  let mut writer =
-    encryptor.wrap_output(armor).map_err(|e| IdentityError::Encrypt(e.to_string()))?;
+  let mut writer = encryptor
+    .wrap_output(armor)
+    .map_err(|e| IdentityError::Encrypt(e.to_string()))?;
 
-  writer.write_all(plaintext).map_err(|e| IdentityError::Encrypt(e.to_string()))?;
+  writer
+    .write_all(plaintext)
+    .map_err(|e| IdentityError::Encrypt(e.to_string()))?;
 
-  let armor = writer.finish().map_err(|e| IdentityError::Encrypt(e.to_string()))?;
-  armor.finish().map_err(|e| IdentityError::Encrypt(e.to_string()))?;
+  let armor = writer
+    .finish()
+    .map_err(|e| IdentityError::Encrypt(e.to_string()))?;
+  armor
+    .finish()
+    .map_err(|e| IdentityError::Encrypt(e.to_string()))?;
 
   Ok(output)
 }

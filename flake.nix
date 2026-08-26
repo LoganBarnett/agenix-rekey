@@ -158,6 +158,10 @@
             inherit pkgs lib;
             inherit (inputs) nixpkgs;
           };
+          checks.multi-flake-tests = import ./tests/multi-flake.nix {
+            inherit pkgs lib;
+            inherit (inputs) nixpkgs;
+          };
           devshells.default = {
             packages = [
               config.treefmt.build.wrapper

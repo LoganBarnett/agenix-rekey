@@ -28,10 +28,10 @@ use std::path::{Path, PathBuf};
 
 use crate::status;
 
-use ragenix_rekey_lib::{
-  decrypt_file, encrypt_to_recipients, IdentityError, IdentitySession,
-};
 use ragenix_rekey_lib::manifest::{GenerateEntry, Manifest};
+use ragenix_rekey_lib::{
+  IdentityError, IdentitySession, decrypt_file, encrypt_to_recipients,
+};
 use thiserror::Error;
 
 // ── Errors ────────────────────────────────────────────────────────────────────
@@ -44,7 +44,9 @@ pub enum GenerateError {
   )]
   UnknownFilterPath(String),
 
-  #[error("no encryption recipients available; add a pubkey to at least one master identity")]
+  #[error(
+    "no encryption recipients available; add a pubkey to at least one master identity"
+  )]
   NoRecipients,
 
   #[error("failed to load identities: {0}")]
@@ -113,10 +115,15 @@ impl<'m> GeneratePlan<'m> {
   /// Used by the combined generate+rekey planner to identify which host-secret
   /// pairs reference a file that will be regenerated and therefore cannot have
   /// their identity hash computed until after generation completes.
-  pub(crate) fn output_paths(&self) -> std::collections::HashSet<std::path::PathBuf> {
-    self.entries.iter().map(|e| self.cwd.join(&e.path)).collect()
+  pub(crate) fn output_paths(
+    &self,
+  ) -> std::collections::HashSet<std::path::PathBuf> {
+    self
+      .entries
+      .iter()
+      .map(|e| self.cwd.join(&e.path))
+      .collect()
   }
-
 }
 
 /// Determine which entries need (re)generation without loading any identities.
@@ -124,30 +131,40 @@ impl<'m> GeneratePlan<'m> {
 /// Validates filter paths, checks staleness, and prints "skipping" lines for
 /// up-to-date entries.  Returns a [`GeneratePlan`] that can be passed to
 /// [`execute`] once an [`IdentitySession`] is available.
-pub fn plan<'m>(args: &GenerateArgs, manifest: &'m Manifest) -> Result<GeneratePlan<'m>, GenerateError> {
+pub fn plan<'m>(
+  args: &GenerateArgs,
+  manifest: &'m Manifest,
+) -> Result<GeneratePlan<'m>, GenerateError> {
   let cwd = std::env::current_dir()?;
 
   // Validate filter paths up-front for a clear error message.
-  for f in &args.filter {
-    let known = manifest
+  if let Some(unknown) = args.filter.iter().find(|f| {
+    !manifest
       .generate
       .iter()
-      .any(|e| e.path == *f || cwd.join(&e.path) == PathBuf::from(f));
-    if !known {
-      return Err(GenerateError::UnknownFilterPath(f.clone()));
-    }
+      .any(|e| e.path == **f || cwd.join(&e.path) == Path::new(f.as_str()))
+  }) {
+    return Err(GenerateError::UnknownFilterPath(unknown.clone()));
   }
 
-  let mut entries: Vec<&'m GenerateEntry> = Vec::new();
+  // Partition wanted entries into up-to-date (reported, then dropped) and stale
+  // (kept for generation).  `partition` preserves manifest order in both
+  // halves, so the skipped lines print in the same order as before.
+  let (up_to_date, entries): (Vec<&'m GenerateEntry>, Vec<&'m GenerateEntry>) =
+    manifest
+      .generate
+      .iter()
+      .filter(|e| wants_entry(e, &args.filter, &args.tags))
+      .partition(|entry| {
+        let output_path = cwd.join(&entry.path);
+        !args.force
+          && output_path.exists()
+          && !deps_are_newer(entry, &output_path, &cwd)
+      });
 
-  for entry in manifest.generate.iter().filter(|e| wants_entry(e, &args.filter, &args.tags)) {
-    let output_path = cwd.join(&entry.path);
-    if !args.force && output_path.exists() && !deps_are_newer(entry, &output_path, &cwd) {
-      status::skipped(&entry.path);
-    } else {
-      entries.push(entry);
-    }
-  }
+  up_to_date
+    .iter()
+    .for_each(|entry| status::skipped_println(&entry.path));
 
   Ok(GeneratePlan { entries, cwd })
 }
@@ -156,7 +173,11 @@ pub fn plan<'m>(args: &GenerateArgs, manifest: &'m Manifest) -> Result<GenerateP
 ///
 /// Callers are responsible for ensuring `session.recipients` is non-empty
 /// before calling this function.
-pub fn execute(plan: GeneratePlan<'_>, args: &GenerateArgs, session: &IdentitySession) -> Result<(), GenerateError> {
+pub fn execute(
+  plan: GeneratePlan<'_>,
+  args: &GenerateArgs,
+  session: &IdentitySession,
+) -> Result<(), GenerateError> {
   let count = plan.entries.len();
   for entry in plan.entries {
     tracing::debug!(path = %entry.path, defs = ?entry.defs, "generating");
@@ -172,7 +193,10 @@ pub fn execute(plan: GeneratePlan<'_>, args: &GenerateArgs, session: &IdentitySe
 /// Identity loading (and any passphrase prompt) is deferred until after we
 /// know there is at least one entry that actually needs (re)generation.
 /// A no-op run (all secrets up-to-date) exits without touching identities.
-pub fn run(args: &GenerateArgs, manifest: &Manifest) -> Result<(), GenerateError> {
+pub fn run(
+  args: &GenerateArgs,
+  manifest: &Manifest,
+) -> Result<(), GenerateError> {
   let work = plan(args, manifest)?;
 
   if work.is_empty() {
@@ -198,7 +222,11 @@ pub fn run(args: &GenerateArgs, manifest: &Manifest) -> Result<(), GenerateError
 
 /// Return `true` if this entry should be generated given the provided
 /// path filter and tag sets.
-fn wants_entry(entry: &GenerateEntry, filter: &[String], tags: &[String]) -> bool {
+fn wants_entry(
+  entry: &GenerateEntry,
+  filter: &[String],
+  tags: &[String],
+) -> bool {
   // No filter at all → generate everything.
   if filter.is_empty() && tags.is_empty() {
     return true;
@@ -227,7 +255,17 @@ fn wants_entry(entry: &GenerateEntry, filter: &[String], tags: &[String]) -> boo
 // ── Staleness check ───────────────────────────────────────────────────────────
 
 /// Return `true` if any dependency is newer than the output file.
-fn deps_are_newer(entry: &GenerateEntry, output_path: &Path, flake_dir: &Path) -> bool {
+///
+/// Dependency paths owned by other flakes are absolute Nix store paths;
+/// `Path::join` yields them unchanged.  Store paths carry an mtime of
+/// epoch+1, so an external dependency never makes the output stale — after a
+/// flake input bump changes an external dependency, regenerate dependents
+/// explicitly with `--force`.
+fn deps_are_newer(
+  entry: &GenerateEntry,
+  output_path: &Path,
+  flake_dir: &Path,
+) -> bool {
   let output_mtime = match output_path.metadata().and_then(|m| m.modified()) {
     Ok(t) => t,
     Err(_) => return true,
@@ -257,9 +295,7 @@ fn generate_entry(
   session: &IdentitySession,
 ) -> Result<(), GenerateError> {
   // Restricted temp directory for dep plaintext and the decrypt wrapper.
-  let dep_dir = tempfile::Builder::new()
-    .prefix("ragenix-deps-")
-    .tempdir()?;
+  let dep_dir = tempfile::Builder::new().prefix("ragenix-deps-").tempdir()?;
 
   set_mode_700(dep_dir.path())?;
 
@@ -289,20 +325,17 @@ fn generate_entry(
   let wrapper_path = dep_dir.path().join("decrypt");
   write_decrypt_wrapper(&wrapper_path, &dep_map)?;
 
-  let wrapper_str = wrapper_path
-    .to_str()
-    .unwrap_or("/dev/null");
+  let wrapper_str = wrapper_path.to_str().unwrap_or("/dev/null");
 
   // Write the git-add wrapper script.
   let git_add_path = dep_dir.path().join("git-add");
   write_git_add_wrapper(&git_add_path, add_to_git)?;
 
-  let git_add_str = git_add_path
-    .to_str()
-    .unwrap_or("true");
+  let git_add_str = git_add_path.to_str().unwrap_or("true");
 
   // Substitute the placeholders baked into the script by apps/manifest.nix.
-  let script = entry.script
+  let script = entry
+    .script
     .replace("__RAGENIX_DECRYPT__", wrapper_str)
     .replace("__RAGENIX_GIT_ADD__", git_add_str);
 
@@ -337,13 +370,11 @@ fn generate_entry(
   }
 
   // Encrypt the generator's stdout.
-  let ciphertext =
-    encrypt_to_recipients(&output.stdout, &session.recipients).map_err(|e| {
-      GenerateError::EncryptSecret {
-        path: entry.path.clone(),
-        source: e,
-      }
-    })?;
+  let ciphertext = encrypt_to_recipients(&output.stdout, &session.recipients)
+    .map_err(|e| GenerateError::EncryptSecret {
+    path: entry.path.clone(),
+    source: e,
+  })?;
 
   // Write the output file.
   if let Some(parent) = output_path.parent() {
@@ -351,7 +382,7 @@ fn generate_entry(
   }
   std::fs::write(output_path, &ciphertext)?;
 
-  status::generated(&entry.path);
+  status::generated_println(&entry.path);
 
   if add_to_git {
     let status = std::process::Command::new("git")
@@ -409,7 +440,10 @@ fn write_decrypt_wrapper(
 /// or via `__RAGENIX_GIT_ADD__` substitution (Nix interpolation style), and
 /// call it unconditionally on any companion files they write alongside the
 /// encrypted secret (e.g. a `.pub` key for a generated private key).
-fn write_git_add_wrapper(wrapper_path: &Path, add_to_git: bool) -> Result<(), std::io::Error> {
+fn write_git_add_wrapper(
+  wrapper_path: &Path,
+  add_to_git: bool,
+) -> Result<(), std::io::Error> {
   let script = if add_to_git {
     "#!/bin/sh\nexec git add \"$@\"\n"
   } else {
@@ -608,6 +642,45 @@ mod tests {
 
     let entry = make_entry_with_dep("output.age", "dep.age");
     assert!(deps_are_newer(&entry, &output, dir.path()));
+  }
+
+  #[test]
+  fn deps_are_newer_absolute_dep_path_ignores_flake_dir() {
+    // A dependency owned by another flake carries an absolute path;
+    // Path::join must yield it unchanged, so its mtime is still compared.
+    let dep_dir = tempdir().unwrap();
+    let out_dir = tempdir().unwrap();
+    let dep = dep_dir.path().join("dep.age");
+    let output = out_dir.path().join("output.age");
+
+    std::fs::write(&dep, b"dep").unwrap();
+    std::fs::write(&output, b"out").unwrap();
+
+    set_mtime(&output, 1000);
+    set_mtime(&dep, 2000); // dep newer than output
+
+    let entry = make_entry_with_dep("output.age", dep.to_str().unwrap());
+    // flake_dir is unrelated to the dep's location; the absolute path wins.
+    assert!(deps_are_newer(&entry, &output, out_dir.path()));
+  }
+
+  #[test]
+  fn decrypt_wrapper_maps_absolute_dep_path() {
+    // The wrapper dispatches on the literal dependency path string, so an
+    // absolute store-style path must round-trip into the case arm.
+    let dir = tempdir().unwrap();
+    let wrapper = dir.path().join("decrypt");
+    let mut dep_map: HashMap<String, PathBuf> = HashMap::new();
+    dep_map.insert(
+      "/nix/store/abcdef-source/secrets/dep.age".to_string(),
+      dir.path().join("dep-plaintext"),
+    );
+    write_decrypt_wrapper(&wrapper, &dep_map).unwrap();
+    let content = std::fs::read_to_string(&wrapper).unwrap();
+    assert!(
+      content.contains("'/nix/store/abcdef-source/secrets/dep.age')"),
+      "expected case arm for the absolute dep path, got: {content}"
+    );
   }
 
   #[test]

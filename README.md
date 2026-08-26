@@ -537,6 +537,65 @@ You have the choice between two storage modes for your rekeyed secrets, which
 are fundamentally different from each other. You can freely switch between them,
 see [the option documentation](#agerekeystoragemode) for more information.
 
+## Multi-flake setups (private overlay flakes)
+
+A common pattern is a public flake that defines your hosts and secrets, plus a
+private wrapper flake that takes the public flake as an input, extends its
+host configurations (e.g. via `extendModules`), and adds secrets that must not
+live in the public repository.
+
+agenix-rekey supports this through *ownership by flake*: a secret belongs to
+the flake whose source tree contains its `rekeyFile`. When you run
+`agenix generate` / `agenix rekey` (or `agenix generate --rekey`) from a
+flake, only the secrets that flake owns are generated and rekeyed. Secrets
+owned by flake inputs are left alone — their already-generated and
+already-rekeyed files are read from the input's source tree — and a single
+summary line reports how many were skipped.
+
+For this to work, each host in the wrapper flake needs a storage directory of
+its own next to the one inherited from the public flake (only used with
+`storageMode = "local"`):
+
+```nix
+# In the wrapper flake, for each extended host:
+{
+  # Appended to the storage dirs inherited from the public flake.
+  age.rekey.localStorageDirs = [ (./. + "/secrets/rekeyed/myhost") ];
+
+  age.secrets.my-private-secret = {
+    # Always set rekeyFile explicitly in a wrapper flake!  The
+    # secretsDir/generatedSecretsDir defaults resolve inside the flake that
+    # defines them — usually the public flake — which would silently make
+    # the secret "owned" by the public flake.
+    rekeyFile = ./secrets/my-private-secret.age;
+    generator.script = "passphrase";
+  };
+}
+```
+
+Then run `agenix generate --rekey --add-to-git` from each flake to manage the
+secrets that flake owns. At evaluation time the module searches all
+`localStorageDirs` entries, so a host finds the public flake's rekeyed
+secrets and the wrapper's rekeyed secrets side by side.
+
+Caveats:
+
+- Set `rekeyFile` explicitly for every secret defined in a wrapper flake, and
+  don't override `age.rekey.secretsDir`/`generatedSecretsDir`/`masterIdentities`
+  from the wrapper — those defaults/settings belong to the flake that defines
+  them.
+- To take over a public secret from the wrapper, `lib.mkForce` its
+  `rekeyFile` to a path in the wrapper; the public flake's rekeyed copy then
+  simply goes unused.
+- Generator dependencies may cross the flake boundary (a wrapper generator
+  can depend on a public secret). Since Nix store files carry no meaningful
+  timestamps, a changed external dependency does not automatically mark
+  dependents stale — regenerate them explicitly with `agenix generate --force`
+  after bumping the input.
+- The legacy bash implementation of `agenix generate` (used by the
+  flake-parts module) is not multi-flake aware; the Rust runtime used by
+  `configure` and the bash `agenix rekey` are.
+
 ## How does it work?
 
 The central problem is that rekeying secrets on-the-fly while building your system
@@ -576,9 +635,9 @@ will read documentation for additional options added by agenix-rekey.
 
 ## `age.secrets.<name>.rekeyFile`
 
-| Type    | `nullOr path` |
-|-----|-----|
-| Default | `null` |
+| Type    | `nullOr path`            |
+|---------|--------------------------|
+| Default | `null`                   |
 | Example | `./secrets/password.age` |
 
 The path to the encrypted .age file for this secret. The file must
@@ -726,8 +785,9 @@ approach and has less edge-cases.
 
 ## `age.rekey.localStorageDir`
 
-| Type    | `path` |
-|-----|-----|
+| Type    | `nullOr path`                                                                             |
+|---------|-------------------------------------------------------------------------------------------|
+| Default | `null`                                                                                    |
 | Example | `./. /* <- flake root */ + "/secrets/rekeyed/myhost" /* separate folder for each host */` |
 
 Only used when `storageMode = "local"`.
@@ -735,6 +795,28 @@ Only used when `storageMode = "local"`.
 The local storage directory for rekeyed secrets. MUST be a path inside of your repository,
 and it MUST be constructed by concatenating to the root directory of your flake. Follow
 the example.
+
+This is shorthand for a single-entry [`localStorageDirs`](#agerekeylocalstoragedirs);
+setting it appends to that list.
+
+## `age.rekey.localStorageDirs`
+
+| Type    | `listOf path`                                               |
+|---------|-------------------------------------------------------------|
+| Default | `[]`                                                        |
+| Example | `[ (./. /* <- flake root */ + "/secrets/rekeyed/myhost") ]` |
+
+Only used when `storageMode = "local"`.
+
+All directories that are searched for rekeyed secrets of this host. Each entry
+MUST be constructed by concatenating to the root directory of the flake that
+owns it, like `localStorageDir`.
+
+This becomes relevant in [multi-flake setups](#multi-flake-setups-private-overlay-flakes):
+a wrapper flake that extends another flake's hosts appends its own storage
+directory here, so rekeyed secrets are found both in the input flake's
+directory and in the wrapper's own directory. `agenix rekey` only ever writes
+to the directory owned by the flake it is invoked from.
 
 ## `age.rekey.derivation`
 
