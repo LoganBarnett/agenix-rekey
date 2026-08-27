@@ -115,7 +115,7 @@ let
   );
 
   gitAddScript = pkgs.writeShellScript "agenix-git-add" ''
-    if [[ "${_ADD_TO_GIT: -false}" == true ]]; then
+    if [[ "''${ADD_TO_GIT:-false}" == true ]]; then
       exec ${pkgs.git}/bin/git add "$@"
     fi
   '';

@@ -31,7 +31,7 @@ pub enum Command {
     force: bool,
 
     /// Stage generated (and removed orphan) files with `git add`.
-    #[arg(short = 'a', long = "add-to-git")]
+    #[arg(short = 'a', long = "add-to-git", env = "AGENIX_REKEY_ADD_TO_GIT")]
     add_to_git: bool,
 
     /// Also select secrets whose tags overlap this comma-separated list.
@@ -52,7 +52,7 @@ pub enum Command {
     force: bool,
 
     /// Stage rekeyed (and removed orphan) files with `git add`.
-    #[arg(short = 'a', long = "add-to-git")]
+    #[arg(short = 'a', long = "add-to-git", env = "AGENIX_REKEY_ADD_TO_GIT")]
     add_to_git: bool,
 
     /// Use a dummy secret value instead of decrypting.
