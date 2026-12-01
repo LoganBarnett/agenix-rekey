@@ -17,12 +17,14 @@
 
 mod commands;
 mod config;
+mod flake;
+mod manifest_source;
 mod status;
 
 use clap::Parser;
-use config::{CliRaw, Command, Config, ConfigError};
-use ragenix_rekey_lib::{init_logging, manifest::Manifest};
-use std::path::Path;
+use config::{CliRaw, Command, Config};
+use manifest_source::ManifestSourceError;
+use ragenix_rekey_lib::init_logging;
 use thiserror::Error;
 
 use commands::combined::CombinedError;
@@ -32,27 +34,8 @@ use ragenix_rekey_lib::{IdentityError, IdentitySession};
 
 #[derive(Debug, Error)]
 enum ApplicationError {
-  #[error("Failed to load configuration: {0}")]
-  ConfigurationLoad(#[from] ConfigError),
-
-  #[error(
-    "--manifest / RAGENIX_REKEY_MANIFEST is required for this subcommand"
-  )]
-  ManifestRequired,
-
-  #[error("Failed to read manifest {path}: {source}")]
-  ManifestRead {
-    path: String,
-    #[source]
-    source: std::io::Error,
-  },
-
-  #[error("Failed to parse manifest {path}: {source}")]
-  ManifestParse {
-    path: String,
-    #[source]
-    source: serde_json::Error,
-  },
+  #[error(transparent)]
+  ManifestSource(#[from] ManifestSourceError),
 
   #[error("Failed to load identities: {0}")]
   Identity(#[from] IdentityError),
@@ -70,17 +53,25 @@ enum ApplicationError {
   NotImplemented(String),
 }
 
-fn main() -> Result<(), ApplicationError> {
+fn main() {
   let cli = CliRaw::parse();
 
-  let config = Config::from_cli(cli).map_err(|e| {
-    eprintln!("Configuration error: {}", e);
-    ApplicationError::ConfigurationLoad(e)
-  })?;
+  let config = match Config::from_cli(cli) {
+    Ok(config) => config,
+    Err(e) => {
+      eprintln!("Configuration error: {e}");
+      std::process::exit(1);
+    }
+  };
 
   init_logging(config.log_level, config.log_format);
 
-  run(config)
+  // A `main` that returns `Result` prints the error's `Debug` form.  That
+  // buries the message written for the user.
+  if let Err(e) = run(config) {
+    eprintln!("error: {e}");
+    std::process::exit(1);
+  }
 }
 
 fn run(config: Config) -> Result<(), ApplicationError> {
@@ -92,7 +83,11 @@ fn run(config: Config) -> Result<(), ApplicationError> {
       tags,
       rekey: also_rekey,
     } => {
-      let manifest = load_manifest(config.manifest.as_deref())?;
+      let manifest = manifest_source::resolve(
+        config.manifest.as_deref(),
+        config.show_trace,
+        config.extra_flake_params.as_deref().unwrap_or(""),
+      )?;
       let gen_args = GenerateArgs {
         force,
         add_to_git,
@@ -137,7 +132,11 @@ fn run(config: Config) -> Result<(), ApplicationError> {
       add_to_git,
       dummy,
     } => {
-      let manifest = load_manifest(config.manifest.as_deref())?;
+      let manifest = manifest_source::resolve(
+        config.manifest.as_deref(),
+        config.show_trace,
+        config.extra_flake_params.as_deref().unwrap_or(""),
+      )?;
       let args = RekeyArgs {
         force,
         add_to_git,
@@ -157,21 +156,4 @@ fn run(config: Config) -> Result<(), ApplicationError> {
       Err(ApplicationError::NotImplemented("update-masterkeys".into()))
     }
   }
-}
-
-/// Read and deserialise the JSON manifest from the provided path.
-fn load_manifest(path: Option<&Path>) -> Result<Manifest, ApplicationError> {
-  let path = path.ok_or(ApplicationError::ManifestRequired)?;
-
-  let content = std::fs::read_to_string(path).map_err(|e| {
-    ApplicationError::ManifestRead {
-      path: path.display().to_string(),
-      source: e,
-    }
-  })?;
-
-  serde_json::from_str(&content).map_err(|e| ApplicationError::ManifestParse {
-    path: path.display().to_string(),
-    source: e,
-  })
 }

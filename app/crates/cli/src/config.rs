@@ -89,9 +89,20 @@ pub struct CliRaw {
 
   /// Path to the JSON manifest produced by the Nix layer.
   /// The manifest contains all host configurations, secret definitions,
-  /// master identities, and generator metadata.
+  /// master identities, and generator metadata.  When omitted, it is built
+  /// from the flake above the working directory with `nix build`.
   #[arg(long, env = "RAGENIX_REKEY_MANIFEST", global = true)]
   pub manifest: Option<PathBuf>,
+
+  /// Pass --show-trace to the nix build that produces the manifest.
+  #[arg(long, env = "RAGENIX_REKEY_SHOW_TRACE", global = true)]
+  pub show_trace: bool,
+
+  /// Flake parameters for the manifest build, such as "?submodules=1".
+  /// They sit between the flake path and the attribute, as in
+  /// `.?submodules=1#agenix-rekey`.
+  #[arg(long, env = "RAGENIX_REKEY_EXTRA_FLAKE_PARAMS", global = true)]
+  pub extra_flake_params: Option<String>,
 
   /// Fail immediately if any identity requires a passphrase prompt.
   /// Useful for CI/automation to avoid blocking on interactive input.
@@ -107,6 +118,8 @@ pub struct Config {
   pub log_level: LogLevel,
   pub log_format: LogFormat,
   pub manifest: Option<PathBuf>,
+  pub show_trace: bool,
+  pub extra_flake_params: Option<String>,
   pub no_prompt: bool,
   pub command: Command,
 }
@@ -127,6 +140,8 @@ impl Config {
       log_level,
       log_format,
       manifest: cli.manifest,
+      show_trace: cli.show_trace,
+      extra_flake_params: cli.extra_flake_params,
       no_prompt: cli.no_prompt,
       command: cli.command,
     })

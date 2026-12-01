@@ -62,6 +62,11 @@ the provided package `agenix-rekey.packages.${system}.default` to your devshell 
 You can also directly call the scripts through your flake with `nix run .#agenix-rekey.<system>.<app>`
 if you don't want to use the wrapper, which may be useful for use in your own scripts.
 
+The Rust binary behind `generate` and `rekey` is
+`.#agenix-rekey.<system>.ragenix-rekey`.  Run from a directory under your flake,
+it builds the manifest itself.  Pass `--manifest` to hand it a manifest of your
+own, such as in a test.
+
 ```nix
 {
   inputs.flake-utils.url = "github:numtide/flake-utils";
@@ -1007,6 +1012,19 @@ The description of [pull request #28](https://github.com/oddlama/agenix-rekey/pu
 If this environment variable is set to `true`, agenix-rekey will only ever try to decrypt with
 the identity given by `AGENIX_REKEY_PRIMARY_IDENTITY`. This is useful in cases where at least one
 of the other configured master identities is always physically available or in other ways inaccessible.
+
+## `RAGENIX_REKEY_MANIFEST`
+
+A manifest for `agenix generate` and `agenix rekey` to use in place of the one
+built from your flake.  The binary reads it directly, so a test can hand in a
+manifest it edited.  `nix build .#agenix-rekey.<system>.manifest` produces the
+default one.
+
+## `RAGENIX_REKEY_SHOW_TRACE` and `RAGENIX_REKEY_EXTRA_FLAKE_PARAMS`
+
+The `agenix` command sets these from its own `--show-trace` and
+`--extra-flake-params`.  The manifest build inside the binary then runs with
+the same flags.
 
 # Testing
 Testing is implemented in a separate subflake. See [this README](./tests/README.md).

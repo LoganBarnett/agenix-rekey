@@ -111,6 +111,7 @@
                   pname = "ragenix-rekey";
                   version = "0.1.0";
                   cargoExtraArgs = "--bin ragenix-rekey";
+                  meta.mainProgram = "ragenix-rekey";
                 };
                 # Map app names to alternate implementation files.
                 # Rust runtime replaces the original bash versions; the .nix
@@ -137,6 +138,11 @@
                   pkgs = pkgs';
                 }
               )
+              // {
+                # The apps are shims around this binary.  A caller with a
+                # manifest of its own runs it directly with --manifest.
+                ragenix-rekey = ragenixBinary;
+              }
             );
         };
 
@@ -161,6 +167,10 @@
           checks.multi-flake-tests = import ./tests/multi-flake.nix {
             inherit pkgs lib;
             inherit (inputs) nixpkgs;
+          };
+          checks.configure-tests = import ./tests/configure.nix {
+            inherit pkgs lib system;
+            inherit (inputs.self) configure;
           };
           devshells.default = {
             packages = [

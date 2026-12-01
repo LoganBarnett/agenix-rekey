@@ -416,3 +416,30 @@ fn multi_flake_owned_secret_generates_with_external_dep() {
     "the external dependency file must not be modified"
   );
 }
+
+/// Without `--manifest` the binary looks for a flake above the working
+/// directory.  From a directory with none, it says so and names the flag.
+#[test]
+fn missing_manifest_and_flake_is_reported() {
+  use tempfile::tempdir;
+
+  let dir = tempdir().expect("Failed to create temp dir");
+  let output = Command::new(binary_path())
+    .arg("generate")
+    .arg("--no-prompt")
+    .current_dir(dir.path())
+    .env_remove("RAGENIX_REKEY_MANIFEST")
+    .output()
+    .expect("Failed to spawn ragenix-rekey");
+
+  assert!(!output.status.success(), "expected a failure exit code");
+  let stderr = String::from_utf8_lossy(&output.stderr);
+  assert!(
+    stderr.contains("flake.nix"),
+    "stderr should name flake.nix:\n{stderr}"
+  );
+  assert!(
+    stderr.contains("--manifest"),
+    "stderr should name --manifest:\n{stderr}"
+  );
+}

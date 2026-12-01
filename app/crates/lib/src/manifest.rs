@@ -1,6 +1,7 @@
 //! Manifest types shared between the Nix layer and all subcommands.
 //!
-//! The Nix layer serialises a [`Manifest`] to JSON and passes its path via
+//! The Nix layer serialises a [`Manifest`] to JSON.  The binary builds it from
+//! the flake above the working directory, or reads the path given by
 //! `--manifest` / `RAGENIX_REKEY_MANIFEST`.  Every subcommand deserialises
 //! the same file and uses whichever fields it needs.
 //!

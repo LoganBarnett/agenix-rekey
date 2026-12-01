@@ -117,6 +117,14 @@ writeShellScriptBin "agenix" ''
     show_help
     exit 1
   fi
+  # The Rust runtime builds the manifest itself.  It needs the nix flags the
+  # front door gives nix run.
+  if [[ -n "$SHOW_TRACE_ARG" ]]; then
+    export RAGENIX_REKEY_SHOW_TRACE=true
+  fi
+  if [[ -n "$FLAKE_PARAMS" ]]; then
+    export RAGENIX_REKEY_EXTRA_FLAKE_PARAMS="$FLAKE_PARAMS"
+  fi
   echo "Collecting information about hosts. This may take a while..." >&2
   exec nix run $SHOW_TRACE_ARG \
     ."$FLAKE_PARAMS"#agenix-rekey.${lib.escapeShellArg stdenv.hostPlatform.system}."$APP" \
